@@ -223,6 +223,11 @@ test('keepalive counts ci_wait watches and stops when it would cost more than a 
     b.state.tokens = 200_000;
     assert.equal(b.api.keepaliveTick(), 'sent');
     assert.match(b.sent.at(-1)[0].content, /ci_wait o\/r#7/);
+    // Agent-facing text prefers the full URL when ci-wait publishes one.
+    b.listeners['ci-wait:state']({ active: true, watches: [{ id: 'w1', target: 'o/r#7', url: 'https://github.com/o/r/pull/7', until: 'checks' }] });
+    b.advance(56 * MIN);
+    assert.equal(b.api.keepaliveTick(), 'sent');
+    assert.match(b.sent.at(-1)[0].content, /ci_wait https:\/\/github\.com\/o\/r\/pull\/7/);
     b.listeners['ci-wait:state']({ active: false, watches: [] });
     assert.equal(b.api.state().keepalivesSent, 0, 'reset once nothing is pending');
     assert.equal(b.api.keepaliveTick(), 'no pending wait');

@@ -148,7 +148,7 @@ export function setup(pi: ExtensionAPI, deps: Deps = {}) {
 	const defaultMaxMin = num(process.env.PI_WAIT_FOR_MAX_MINUTES, 120);
 	const keepaliveOff = ["off", "0", "false", "no"].includes((process.env.PI_WAIT_KEEPALIVE ?? "auto").toLowerCase());
 	const watches = new Map<string, WaitWatch>();
-	let ciActive: { target: string }[] = [];
+	let ciActive: { target: string; url?: string }[] = [];
 	let ctxRef: any = null;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let kaTimer: ReturnType<typeof setInterval> | undefined;
@@ -268,7 +268,7 @@ export function setup(pi: ExtensionAPI, deps: Deps = {}) {
 		try { tokens = ctxRef.getContextUsage?.()?.tokens; } catch { tokens = undefined; }
 		const econ = keepaliveEconomics(ctxRef.model, tokens);
 		if (!keepaliveWorthIt(keepalivesSent, econ)) return econ ? `not worth it (${keepalivesSent} sent)` : "economics unknown";
-		const what = [...[...watches.values()].map((w) => `${w.id} ${describe(w)}`), ...ciActive.map((c) => `ci_wait ${c.target}`)];
+		const what = [...[...watches.values()].map((w) => `${w.id} ${describe(w)}`), ...ciActive.map((c) => `ci_wait ${c.url ?? c.target}`)];
 		const text = [
 			`WAIT KEEPALIVE - still waiting on: ${what.join("; ")}.`,
 			"This turn only refreshes the prompt cache so the wake-up reads it instead of rewriting it.",
