@@ -241,6 +241,10 @@ FAILOVER_STATUSES = {401, 403, 429, 529}
 # (wait). Only the former is worth a failover — see operator notes:
 # claude-token-rotation-oss.md and anthropic-ratelimit-buckets.md §3.
 BURST_WAIT_MAX = float(os.environ.get("CC_PROXY_BURST_WAIT_MAX", "15"))
+# A connect error (DNS, reset, timeout) says the network blinked, not that the
+# account is unusable: retry the same account once after this pause before
+# failing over, since another account starts with a cold prompt cache.
+RECONNECT_PAUSE = float(os.environ.get("CC_PROXY_RECONNECT_PAUSE", "1"))
 UNIFIED_STATUS_RE = re.compile(r"^anthropic-ratelimit-unified-(?:[a-z0-9_]+-)?status$")
 # `representative-claim` names the bucket the account-level status refers to,
 # using the long name; the per-bucket headers use these abbreviations.
@@ -1664,6 +1668,28 @@ def _prune_affinity(now: float) -> None:
         LAST_PICK.popitem(last=False)
 
 
+def restore_affinity(session_key: str | None, bucket: str, failed_fp: str,
+                     before: tuple[str, float] | None) -> None:
+    """Undo the pin a failed connect left behind; the session keeps its account.
+
+    pick() records the account it chose before the request is sent. When the
+    send fails without an HTTP response, nothing was learned about that account,
+    yet the pin now names it (or whichever account the failover loop tried
+    last), and the session's next request lands there with a cold prompt cache.
+    Measured 2026-10-17..12-07: 6,987 of 6,992 "cooldown" moves followed a
+    connect error (laptop sleep/Wi-Fi), behind 75% of mid-run cache misses.
+    Only an untouched pin is restored, so a concurrent request's real move stands.
+    """
+    akey = _affinity_key(session_key, bucket)
+    current = LAST_PICK.get(akey)
+    if current is None or current[0] != failed_fp:
+        return
+    if before is None:
+        del LAST_PICK[akey]
+    else:
+        LAST_PICK[akey] = before
+
+
 def five_hour_pressure(t: Tok, now: float) -> float:
     reset = _iso_epoch(t.u5_reset)
     seconds = max(60.0, reset - now) if reset is not None and reset > now else 5 * 3600.0
@@ -2658,6 +2684,9 @@ class Handler(BaseHTTPRequestHandler):
             messages_len = None
         boundary = (messages_len is not None and messages_len <= 2) or self.headers.get("x-cc-proxy-boundary") == "1"
         paced: set[str] = set()  # tokens already given one burst-429 pause
+        reconnected: set[str] = set()     # tokens already given one retry after an offline error
+        connect_failed: set[str] = set()  # tokens that never returned an HTTP response
+        request_affinity = LAST_PICK.get(_affinity_key(session_key, bucket_key(model)))
         offline_failures = 0  # upstream calls that failed because the network is down
         contacted = False     # any token actually reached upstream (got an HTTP response)
         class_name = self.headers.get("x-cc-proxy-class", "interactive")
@@ -2668,8 +2697,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_api_error(503, f"class {class_name} may not use {model}", "overloaded_error")
             return
 
-        # Every token may burn one extra attempt on a burst pause before failover.
-        for _ in range(max(1, valid_count + 1) + valid_count):
+        # Every token may burn one extra attempt on a burst pause and one on a
+        # reconnect before failover.
+        for _ in range(max(1, valid_count + 1) + 2 * valid_count):
             with LOCK:
                 bucket = bucket_key(model)
                 affinity_before = LAST_PICK.get(_affinity_key(session_key, bucket))
@@ -2678,7 +2708,9 @@ class Handler(BaseHTTPRequestHandler):
                 if tok is not None and previous and previous != tok.fp:
                     # A session changed account: the only move that costs a prompt cache.
                     previous_tok = next((item for item in STATE if item.fp == previous), None)
-                    if previous in forced_cooldown_fps():
+                    if previous in connect_failed:
+                        reason = "connect"
+                    elif previous in forced_cooldown_fps():
                         reason = "forced"
                     elif previous in tried or (previous_tok and time.time() < cooldown_deadline(previous_tok, model)):
                         reason = "cooldown"
@@ -2723,7 +2755,14 @@ class Handler(BaseHTTPRequestHandler):
                     offline_failures += 1
                 log(f"{self.command} {endpoint} -> token {tok.fp} ERROR "
                     f"{exc.__class__.__name__}" + (" [offline]" if offline else ""))
+                with LOCK:
+                    restore_affinity(session_key, bucket_key(model), tok.fp, request_affinity)
+                if offline and tok.fp not in reconnected:
+                    reconnected.add(tok.fp)
+                    time.sleep(RECONNECT_PAUSE)  # outside LOCK: never block other requests
+                    continue
                 tried.add(tok.fp)
+                connect_failed.add(tok.fp)
                 continue
 
             with LOCK:
