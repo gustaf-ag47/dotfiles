@@ -58,6 +58,13 @@ class ShapeTest(unittest.TestCase):
         self.assertEqual(out.returncode, 1)
         self.assertIn("needs root", out.stderr)
 
+    def test_unit_has_no_ordering_cycle_with_tlp(self):
+        # tlp.service is After=multi-user.target; lid-power is WantedBy it.
+        unit = (ROOT / "system/hosts/xps14/files/etc/systemd/system/lid-power.service").read_text()
+        directives = [l for l in unit.splitlines() if not l.startswith("#")]
+        self.assertIn("WantedBy=multi-user.target", directives)
+        self.assertFalse([l for l in directives if l.startswith(("After=", "Wants=", "Requires=")) and "tlp" in l])
+
     def test_enabled_for_xps14(self):
         services = (ROOT / "system/hosts/xps14/services").read_text()
         self.assertIn("enable lid-power.service", services)
