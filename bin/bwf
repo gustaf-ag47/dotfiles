@@ -41,6 +41,11 @@ done
 
 mkdir -p "$DIR" && chmod 700 "$DIR"
 
+# Never let bw prompt: with a stale session it otherwise waits forever for a
+# master password on stdin (no tty under a Hyprland keybinding), so bwf hangs
+# before wofi opens. Failing fast lets bw_s drop the session and re-unlock.
+bw() { command bw --nointeraction "$@"; }
+
 die() { if [[ "$UI" == "wofi" ]]; then notify_err "$*"; else echo "$*" >&2; fi; exit 1; }
 notify_err() { notify-send -u critical -a bwf "bwf" "$*" 2>/dev/null || echo "$*" >&2; }
 say() { if [[ "$UI" == "wofi" ]]; then notify-send -a bwf -t 3000 "bwf" "$*" 2>/dev/null; else echo "$*"; fi; }
@@ -59,7 +64,7 @@ session() {
     s="$(BW_PW="$pw" bw unlock --raw --passwordenv BW_PW)" || { notify_err "unlock failed"; exit 1; }
     unset pw
   else
-    s="$(bw unlock --raw </dev/tty)" || die "unlock failed"
+    s="$(command bw unlock --raw </dev/tty)" || die "unlock failed"
   fi
   (umask 077; printf '%s' "$s" > "$SESSION_FILE")
   printf '%s' "$s"
