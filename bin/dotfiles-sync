@@ -20,6 +20,9 @@ force=false
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles-sync"
 LAST_ALERT="$STATE_DIR/last-alert"
+# Desktop id of the shown alert: critical notifications never time out, so a
+# new alert replaces it and recovery closes it (instead of leaving it stuck).
+ALERT_ID="$STATE_DIR/alert-id"
 
 desktop() {  # <urgency> <message>
   command -v notify-send >/dev/null && notify-send -a dotfiles-sync -u "$1" "dotfiles" "$2" 2>/dev/null || true
@@ -35,12 +38,28 @@ alert() {  # <urgency> <key> <message>: a problem; shown once per key, repeats g
   mkdir -p "$STATE_DIR"
   [[ "$(cat "$LAST_ALERT" 2>/dev/null)" == "$2" ]] && return 0
   printf '%s\n' "$2" > "$LAST_ALERT"
-  desktop "$1" "$3"
+  command -v notify-send >/dev/null || return 0
+  local id replace=()
+  id="$(cat "$ALERT_ID" 2>/dev/null || true)"
+  [[ "$id" =~ ^[0-9]+$ ]] && replace=(-r "$id")
+  id="$(notify-send -p "${replace[@]}" -a dotfiles-sync -u "$1" "dotfiles" "$3" 2>/dev/null)" || return 0
+  printf '%s\n' "$id" > "$ALERT_ID"
+}
+
+close_alert() {  # dismiss the shown alert, if any
+  local id
+  id="$(cat "$ALERT_ID" 2>/dev/null || true)"
+  rm -f "$ALERT_ID"
+  [[ "$id" =~ ^[0-9]+$ ]] || return 0
+  gdbus call --session --dest org.freedesktop.Notifications \
+    --object-path /org/freedesktop/Notifications \
+    --method org.freedesktop.Notifications.CloseNotification "$id" &>/dev/null || true
 }
 
 resolved() {  # the last alerted problem is gone; say so once
   [[ -f "$LAST_ALERT" ]] || return 0
   rm -f "$LAST_ALERT"
+  close_alert
   notify low "sync working again"
 }
 

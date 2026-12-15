@@ -1,0 +1,7 @@
+[Unit]
+Description=One summary of pi agents (needs you, done, safe to retire, resumable)
+ConditionPathExists=/tmp/tmux-%U/default
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/pi-agents digest --notify

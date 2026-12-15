@@ -29,7 +29,10 @@ class SyncFixture(unittest.TestCase):
         fake = self.tmp / "fakebin"
         fake.mkdir()
         # notify-send records its message; hyprctl/tmux must never touch the real session.
-        (fake / "notify-send").write_text(f'#!/bin/bash\nprintf "%s|%s\\n" "$4" "${{@: -1}}" >> "{self.log}"\n')
+        (fake / "notify-send").write_text(
+            '#!/bin/bash\nu=; a=("$@"); for i in "${!a[@]}"; do [[ ${a[i]} == -u ]] && u=${a[i+1]}; done\n'
+            f'printf "%s|%s\\n" "$u" "${{@: -1}}" >> "{self.log}"\necho 7\n'
+        )
         for name in ("hyprctl", "tmux"):
             (fake / name).write_text("#!/bin/bash\nexit 0\n")
         for f in fake.iterdir():

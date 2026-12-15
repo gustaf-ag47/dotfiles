@@ -135,22 +135,20 @@ test('none routable -> single error line, no model change, no repeat', async () 
   assert.equal(noRouteLine([]), '✗ no provider routable — oracle unreachable');
 });
 
-test('turn boundary proactively follows preferred and manual pin disables it', async () => {
-  const preferred = { ...codex(true), pressure: 2e-7 };
-  const { core, calls, tick } = harness({ routes: [
-    { ...answer([anthropic(true), codex(true)]), preferred },
-    { ...answer([anthropic(true), codex(true)]), preferred },
-  ] });
-  tick(RECOVERY_POLL_MS);
-  assert.equal(await core.onTurnStart({ provider: 'anthropic', model: 'claude-fable-5-1' }), true);
-  assert.deepEqual(calls.setModel, [{ provider: 'openai-codex', model: 'gpt-6-astra' }]);
-  assert.match(calls.notify[0][1], /quota pressure/);
-  core.setPinned(true);
-  tick(RECOVERY_POLL_MS);
-  assert.equal(await core.onTurnStart({ provider: 'openai-codex', model: 'gpt-6-astra' }), false);
-  core.setPinned(false);
-  core.onManualModelSelect({ provider: 'deepseek', model: 'deepseek-flash' });
-  assert.equal(core.state.pinned, true);
+test('healthy turn boundaries ignore quota pressure for every selected provider', async () => {
+  for (const current of [anthropic(true), codex(true), deepseek(true)]) {
+    const { core, calls, tick } = harness({ routes: [
+      { ...answer([anthropic(true), codex(true)]), preferred: { ...codex(true), pressure: 1 } },
+    ] });
+    for (let turn = 0; turn < 3; turn++) {
+      tick(RECOVERY_POLL_MS);
+      assert.equal(await core.onTurnStart(current), false);
+    }
+    assert.deepEqual(calls.route, [], 'healthy sessions do not consult the route oracle');
+    assert.deepEqual(calls.setModel, []);
+    assert.deepEqual(calls.notify, []);
+    assert.equal(core.state.original, null);
+  }
 });
 
 test('explicit --model at launch blocks pressure routing, not exhaustion failover', async () => {
@@ -168,36 +166,19 @@ test('explicit --model at launch blocks pressure routing, not exhaustion failove
   assert.deepEqual(calls.setModel, [{ provider: 'openai-codex', model: 'gpt-6-astra' }]);
 });
 
-test('no explicit launch model retains pressure routing (--models is not --model)', async () => {
-  const preferred = { ...codex(true), pressure: 2e-7 };
+test('unpinned sessions ignore pressure but still fail over on exhaustion', async () => {
   const { core, calls, tick } = harness({
     launchArgs: ['/usr/bin/node', '/usr/bin/pi', '--models', 'anthropic/*'],
-    routes: [{ ...answer([anthropic(true), codex(true)]), preferred }],
+    routes: [{ ...answer([anthropic(false), codex(true)]), preferred: codex(true) }],
   });
+  const original = { provider: 'anthropic', model: 'claude-opus-5-5' };
   tick(RECOVERY_POLL_MS);
   assert.equal(core.state.pinned, false);
-  assert.equal(await core.onTurnStart({ provider: 'anthropic', model: 'claude-fable-5-1' }), true);
+  assert.equal(await core.onTurnStart(original), false);
+  assert.deepEqual(calls.route, []);
+  assert.deepEqual(calls.setModel, []);
+  assert.equal(await core.onPoolExhausted(original), true);
   assert.deepEqual(calls.setModel, [{ provider: 'openai-codex', model: 'gpt-6-astra' }]);
-});
-
-test('pressure-driven switch-back follows preferred anthropic at a later turn boundary', async () => {
-  const preferredCodex = { ...codex(true), pressure: 2e-7 };
-  const preferredAnthropic = { ...anthropic(true), pressure: 3e-7 };
-  const { core, calls, tick } = harness({ routes: [
-    { ...answer([anthropic(true), codex(true)]), preferred: preferredCodex },
-    { ...answer([anthropic(true), codex(true)]), preferred: preferredAnthropic },
-  ] });
-  tick(RECOVERY_POLL_MS);
-  const original = { provider: 'anthropic', model: 'claude-fable-5-1' };
-  assert.equal(await core.onTurnStart(original), true);
-  tick(RECOVERY_POLL_MS);
-  assert.equal(await core.onTurnStart({ provider: 'openai-codex', model: 'gpt-6-astra' }), false);
-  assert.deepEqual(calls.setModel, [
-    { provider: 'openai-codex', model: 'gpt-6-astra' }, original,
-  ]);
-  assert.deepEqual(calls.notify.at(-1), ['info', '↩ back to anthropic/claude-fable-5-1: pool recovered']);
-  assert.equal(core.state.original, null);
-  assert.equal(core.state.pressureDriven, false);
 });
 
 test('no proactive switch inside the proxy sticky band', async () => {

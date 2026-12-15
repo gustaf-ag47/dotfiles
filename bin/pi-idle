@@ -1,0 +1,7 @@
+#!/bin/sh
+# pi-idle: agents that are not working or parked (needs you, done, idle).
+# Kept as a name for muscle memory; the dashboard is pi-agents.
+#   pi-idle          wofi (Super+I)
+#   pi-idle --fzf    terminal dashboard (tmux prefix i)
+#   pi-idle --list   print rows
+exec pi-agents --filter waiting "$@"

@@ -44,7 +44,7 @@
   // and each click opens an eww drop-down panel (bin/popover).
   "group/sys": {
     "orientation": "inherit",
-    "modules": ["custom/sys", "custom/llm-usage"]
+    "modules": ["custom/sys", "custom/llm-usage", "custom/pi-agents"]
   },
   "group/conn": {
     "orientation": "inherit",
@@ -176,6 +176,19 @@
     "interval": 300,
     "tooltip": true,
     "on-click": "popover llm"
+  },
+
+  // pi agents: needs-you count and done count; signal 9 = instant refresh
+  // from `pi-agents notify` (pi-status extension). Click: dashboard.
+  "custom/pi-agents": {
+    "exec": "pi-agents waybar",
+    "return-type": "json",
+    "interval": 15,
+    "signal": 9,
+    "tooltip": true,
+    "on-click": "pi-agents popup --filter waiting",
+    "on-click-middle": "pi-agents next",
+    "on-click-right": "pi-agents popup --filter all"
   },
 
   // cpu/mem/disk collapsed into one chip; detail in the tooltip, colour by state.

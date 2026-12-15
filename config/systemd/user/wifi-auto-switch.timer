@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for home or office Wi-Fi while on hotspot
+
+[Timer]
+OnBootSec=60
+OnUnitInactiveSec=30
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

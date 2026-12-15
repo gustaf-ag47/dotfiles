@@ -122,7 +122,7 @@ export function setup(pi: ExtensionAPI, deps: Deps = {}) {
 	};
 
 	function emitState() {
-		const list = [...watches.values()].map((w) => ({ id: w.id, target: label(w), until: w.until }));
+		const list = [...watches.values()].map((w) => ({ id: w.id, target: label(w), until: w.until, since: w.registeredAt, deadline: w.registeredAt + maxMs }));
 		pi.events?.emit?.("ci-wait:state", { active: list.length > 0, watches: list });
 		if (ctxRef?.hasUI) {
 			const text = [...watches.values()].map((w) => `⏳ ci ${w.pr ? `#${w.pr}` : w.run ? `run ${w.run}` : w.branch}${w.progress ? ` ${w.progress}` : ""}`).join("  ");

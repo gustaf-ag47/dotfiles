@@ -100,11 +100,12 @@ act() {
 		if nmcli -t -f NAME con show | grep -qxF "$arg"; then
 			nmcli con up id "$arg" >/dev/null || notify-send -u normal "Wi-Fi" "Could not connect to $arg"
 		else
-			terminal -e nmtui-connect "$arg" # password prompt
+			popover close; setsid -f network-menu wifi # unsaved: picker asks for the password
 		fi
 		;;
 	net:rescan) nmcli dev wifi rescan 2>/dev/null || true ;;
-	net:nmtui) terminal -e nmtui ;;
+	net:picker) popover close; setsid -f network-menu wifi ;;
+	net:manage) popover close; setsid -f network-menu manage ;;
 	bt:power) bluetoothctl power "$arg" >/dev/null ;;
 	bt:connect) bluetoothctl connect "$arg" >/dev/null || notify-send -u normal "Bluetooth" "Could not connect" ;;
 	bt:disconnect) bluetoothctl disconnect "$arg" >/dev/null ;;
@@ -124,7 +125,7 @@ act() {
 	*) echo "popover: unknown action $topic:$action" >&2; exit 2 ;;
 	esac
 	# Refresh the panel right away instead of waiting for the next poll.
-	case "$action" in btop | nmtui | pair | mixer | tlp | report | power) ;; *) eww update "tick=$RANDOM" 2>/dev/null || true ;; esac
+	case "$action" in btop | picker | manage | pair | mixer | tlp | report | power) ;; *) eww update "tick=$RANDOM" 2>/dev/null || true ;; esac
 }
 
 # ------------------------------------------------------------ open/close --

@@ -1,0 +1,9 @@
+[Unit]
+Description=pi agents digest every two hours
+
+[Timer]
+OnBootSec=30min
+OnUnitActiveSec=2h
+
+[Install]
+WantedBy=timers.target

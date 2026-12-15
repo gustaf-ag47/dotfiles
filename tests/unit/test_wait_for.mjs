@@ -86,6 +86,9 @@ test('file wait registers, terminates, wakes once when the pattern appears', asy
   assert.match(res.content[0].text, /^wait_for registered: wf1 \/log =~ \/\^EXIT=\\d\+\//);
   assert.deepEqual(b.events.at(-1)[0], 'wait-for:state');
   assert.equal(b.events.at(-1)[1].active, true);
+  const w0 = b.events.at(-1)[1].watches[0];
+  assert.equal(w0.kind, 'file');
+  assert.equal(w0.deadline - w0.since, 120 * 60_000, 'state carries start and give-up time');
   b.advance(10_000); await b.api.tick();
   assert.equal(b.sent.length, 0, 'interval not elapsed: not even checked');
   b.advance(30_000); await b.api.tick();

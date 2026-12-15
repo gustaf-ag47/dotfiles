@@ -7,6 +7,10 @@ set -euo pipefail
 #   bwf --wofi [scope]     same, as wofi popups (for a Hyprland keybinding)
 #   bwf [--wofi] add       create a login: name, username, password (empty =
 #                          generate), url, folder; copies the password
+#   bwf [--wofi] passwd [scope]
+#                          pick a login, set a new password (empty =
+#                          generate); bw keeps the old in password history.
+#                          Also "Change password" in the field picker.
 #   bwf lock               forget session + cached vault
 #   bwf sync               refresh the cached vault now
 #
@@ -74,20 +78,28 @@ session() {
 bw_s() {
   local s out
   s="$(session)"
-  if out="$(bw --session "$s" "$@" 2>/dev/null)"; then
+  # --nointeraction: with a stale session bw would otherwise "prompt" for the
+  # master password on a non-tty, read EOF and exit 0 with an empty line.
+  if out="$(bw --nointeraction --session "$s" "$@" 2>/dev/null)"; then
     printf '%s' "$out"
     return
   fi
-  rm -f "$SESSION_FILE" "$ITEMS_FILE"
+  rm -f "$SESSION_FILE" "$ITEMS_FILE" "$FOLDERS_FILE"
   s="$(session)"
-  bw --session "$s" "$@"
+  bw --nointeraction --session "$s" "$@"
+}
+
+# valid_list <file>: a decrypted bw list (JSON array); items must be non-empty
+valid_list() {
+  jq -e 'type == "array"' "$1" &>/dev/null || return 1
+  [[ "$1" != *items* ]] || jq -e 'length > 0' "$1" &>/dev/null
 }
 
 # write_cache <file> <bw args...>: atomic, 0600, no leftovers on failure
 write_cache() {
   local target="$1" tmp; shift
-  tmp="$(mktemp -p "$DIR")"
-  if "$@" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
+  tmp="$(mktemp -p "$DIR" "tmp.$(basename "$target").XXXXXX")"
+  if "$@" > "$tmp" 2>/dev/null && valid_list "$tmp"; then
     chmod 600 "$tmp" && mv -f "$tmp" "$target"
   else
     rm -f "$tmp"; return 1
@@ -102,15 +114,15 @@ fetch_vault() {  # foreground, into the cache
 refresh_background() {
   (
     s="$(cat "$SESSION_FILE" 2>/dev/null)" || exit 0
-    bw --session "$s" sync &>/dev/null || exit 0
-    write_cache "$FOLDERS_FILE" bw --session "$s" list folders
-    write_cache "$ITEMS_FILE" bw --session "$s" list items
+    bw --nointeraction --session "$s" sync &>/dev/null || exit 0
+    write_cache "$FOLDERS_FILE" bw --nointeraction --session "$s" list folders
+    write_cache "$ITEMS_FILE" bw --nointeraction --session "$s" list items
   ) &>/dev/null &
   disown
 }
 
 cache_fresh() {
-  [[ -s "$ITEMS_FILE" && -s "$FOLDERS_FILE" ]] || return 1
+  valid_list "$ITEMS_FILE" && valid_list "$FOLDERS_FILE" || return 1
   local age=$(( $(date +%s) - $(stat -c %Y "$ITEMS_FILE") ))
   (( age < CACHE_TTL ))
 }
@@ -152,7 +164,7 @@ choose() {
 }
 
 cmd_add() {
-  cache_fresh || fetch_vault
+  cache_fresh || fetch_vault || die "Could not load the Bitwarden vault (locked or offline?)"
   local name user pass url folder folder_id="null" json
 
   # URL first: name defaults to its host, like the browser extension does
@@ -186,10 +198,46 @@ cmd_add() {
   disown
 }
 
+# --- passwd ------------------------------------------------------------------
+# cmd_passwd <item-id>: set a new password on a login, keep the old in history
+cmd_passwd() {
+  local id="$1" item name old pass again
+  bw_s sync >/dev/null || true
+  # Edit the live item, not the cache, so concurrent changes are not reverted
+  item="$(bw_s get item "$id")" || die "passwd: could not read item"
+  name="$(jq -r .name <<<"$item")"
+  old="$(jq -r '.login.password // empty' <<<"$item")"
+
+  pass="$(ask "New password for $name (empty = generate)" "" --secret)"
+  if [[ -z "$pass" ]]; then
+    pass="$(bw_s generate -ulns --length 24)"
+  else
+    again="$(ask "Repeat password" "" --secret)"
+    [[ "$pass" == "$again" ]] || die "passwd: passwords do not match, nothing changed"
+  fi
+  local msg="Password of '$name' changed"
+  if [[ "$pass" == "$old" ]]; then
+    # e.g. the browser extension already saved it: nothing to do, not an error
+    msg="'$name' already has this password"
+  else
+    # bw edit moves the old password into passwordHistory itself
+    item="$(jq -c --arg p "$pass" '.login.password = $p' <<<"$item")"
+    bw_s edit item "$id" "$(printf '%s' "$item" | bw encode)" >/dev/null || die "passwd: bw edit failed"
+    fetch_vault || true
+  fi
+  printf '%s' "$pass" | copy
+  say "$msg. Copied, clears in ${CLEAR_SECONDS}s."
+  ( sleep "$CLEAR_SECONDS"; wl-copy --clear 2>/dev/null || true; ) &>/dev/null &
+  disown
+}
+
 # --- subcommands -------------------------------------------------------------
+MODE=copy
 case "${1:-}" in
   add)
     cmd_add; exit 0 ;;
+  passwd)
+    MODE=passwd; shift ;;
   lock)
     s="$(cat "$SESSION_FILE" 2>/dev/null || true)"
     [[ -n "$s" ]] && bw --session "$s" lock &>/dev/null || true
@@ -200,11 +248,11 @@ case "${1:-}" in
     bw_s sync >/dev/null && fetch_vault && echo "bwf: vault refreshed."
     exit 0 ;;
   -h|--help)
-    sed -n '3,24p' "$0"; exit 0 ;;
+    sed -n '3,28p' "$0"; exit 0 ;;
 esac
 
 # --- scope -------------------------------------------------------------------
-cache_fresh || fetch_vault
+cache_fresh || fetch_vault || die "Could not load the Bitwarden vault (locked or offline?)"
 refresh_background
 
 # Scopes: all, private, then each "<scope>: <folder>, <folder>" line of the config.
@@ -304,6 +352,10 @@ fi
 printf '%s' "$scope" > "$SCOPE_FILE"
 details="$(jq -c --arg id "$item_id" '.[] | select(.id == $id)' "$ITEMS_FILE")"
 
+if [[ "$MODE" == "passwd" ]]; then
+  cmd_passwd "$item_id"; exit 0
+fi
+
 # --- pick field --------------------------------------------------------------
 fields=()
 field_values=()
@@ -331,7 +383,7 @@ while IFS=$'\t' read -r fname ftype fvalue; do
   if [[ "$ftype" == "1" ]]; then add "$fname: ********" "$fvalue"; else add "$fname: $fvalue" "$fvalue"; fi
 done < <(jq -r '.fields[]? | [(.name // "Field"), (.type|tostring), (.value // "")] | @tsv' <<<"$details")
 
-[[ ${#fields[@]} -gt 0 ]] || { echo "No fields available for this item."; exit 0; }
+add "✎ Change password…" "__PASSWD__"
 
 if [[ "$UI" == "fzf" ]]; then
   selected_index="$(printf '%s\n' "${fields[@]}" \
@@ -347,6 +399,7 @@ fi
 [[ -n "$selected_index" ]] || { say "No field selected."; exit 0; }
 
 value="${field_values[$((selected_index - 1))]}"
+[[ "$value" == "__PASSWD__" ]] && { cmd_passwd "$item_id"; exit 0; }
 [[ "$value" == "__TOTP__" ]] && value="$(bw_s get totp "$item_id")"
 
 printf '%s' "$value" | copy

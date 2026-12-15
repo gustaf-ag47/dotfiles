@@ -411,7 +411,7 @@ done
 if [ "$MODEL_EXPLICIT" = "0" ]; then
 	ROUTE_URL="http://127.0.0.1:${CC_PROXY_PORT:-8788}/_route?class=${CLASS}"
 	MODEL="$(curl -fsS "$ROUTE_URL" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); p=d.get("preferred") or d.get("first_routable") or {}; print(p.get("provider","")+"/"+p.get("model", ""))' || true)"
-	[ -n "$MODEL" ] || MODEL="${PI_DELEGATE_MODEL:-openai-codex/gpt-6-luna}"
+	[ -n "$MODEL" ] || MODEL="${PI_DELEGATE_MODEL:-openai-codex/gpt-6.1-sol}"
 fi
 MODEL_ARGS=()
 [ -z "$PROVIDER" ] || MODEL_ARGS+=(--provider "$PROVIDER")

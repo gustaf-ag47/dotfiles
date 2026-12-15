@@ -99,7 +99,8 @@
               :sub "${n.signal}%${n.secure ? '  󰌾' : ''}" :active {n.active}
               :cmd "popover act net connect '${n.ssid}'")))
     (actions (action :label "rescan" :icon "󰑓" :cmd "popover act net rescan")
-             (action :label "nmtui"  :icon "󰒓" :cmd "popover act net nmtui"))))
+             (action :label "networks" :icon "󰒓" :cmd "popover act net picker")
+             (action :label "edit"   :icon "󰏫" :cmd "popover act net manage"))))
 
 (defwidget bt-panel []
   (panel :title "Bluetooth" :icon "󰂯"
