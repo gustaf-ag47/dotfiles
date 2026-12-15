@@ -10,7 +10,9 @@ export NOTES="$SYNC/Vault"
 # Data classes inside $SYNC (layout + filing rules: $SYNC/README.md).
 # Use these instead of hardcoding ~/sync/<dir> in scripts.
 export DOCS="$SYNC/docs"         # records: bank, tax, house, health
-export LIBRARY="$SYNC/library"   # books, papers, courses
+# Keep $LIBRARY as a shell shortcut. Exporting it overrides pacman-contrib's
+# own LIBRARY path (including in new shells spawned by an old tmux server).
+typeset -g +x LIBRARY="$SYNC/library"   # books, papers, courses
 export STATE="$SYNC/state"       # app state behind ~/.aws, ~/.kube, pass, ...
 export ARCHIVE="$SYNC/archive"   # finished/old, device backups, move logs
 export SCRATCH="/mnt/my_encrypted_nvme/scratch"  # NOT synced, NOT backed up
