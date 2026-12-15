@@ -1,0 +1,1048 @@
+#!/usr/bin/env python3
+"""pi-agents: one dashboard for every pi agent in tmux.
+
+  pi-agents [--fzf|--wofi] [--filter F]   pick an agent and jump to its pane
+  pi-agents popup [--filter F]            the fzf dashboard in a floating terminal
+  pi-agents --list [--filter F] [--json]  print rows (debugging)
+  pi-agents waybar                        Waybar JSON: needs-you / done counts
+  pi-agents notify PANE KIND TEXT         desktop notification with a Jump action
+                                          (spawned by the pi-status extension)
+  pi-agents next                          inbox (Super+J): jump to the most urgent
+                                          agent - error, dialog, question, done -
+                                          cycling on repeat presses
+  pi-agents jump-last                     jump to the newest notified agent still alive
+  pi-agents forget PANE                   close a pane's notifications
+  pi-agents retire PANE [--force]         close a finished agent: refuses while it
+  pi-agents retire --candidates           works, waits, has sub-agents, dirty or
+                                          unpushed git, or an open PR
+  pi-agents resume [--list|--all|KEY..]   reopen agents that vanished with work in
+                   [--any]                flight (never quit or retired); --any also
+                                          offers ones that were done or idle
+  pi-agents gc [--apply]                  dead tmux panes, old registry entries
+  pi-agents digest [--notify]             one summary: needs, done, overdue
+                                          waits, safe to retire, resumable; saved
+                                          to $XDG_STATE_HOME/pi-agents/digest.md,
+                                          --notify only when something is actionable
+                                          (pi-agents-digest.timer, every 2 h)
+
+Notifications: clicking the body or "Jump" jumps; jumping by any route closes
+the agent's notification. Unanswered ones close after NOTIFY_TTL.
+
+Filters: needs (dialog open, error, or the agent asked a question), waiting
+(needs + done + idle: everything that is not working or parked; default),
+all. Rows: status, idle time, tmux location, window name, delegate parent,
+best-matching PR with CI/review badges (from pr-jump), last reply.
+Delegate sub-agents are nested (└) under their coordinator when both are
+listed; the family sorts by its most urgent member.
+
+Status comes from the pi-status extension ($XDG_STATE_HOME/pi-status/<pid>.json,
+exact). Agents started before it was installed fall back to reading the
+screen (marked "?") until they /reload; ctrl-r in the dashboard does that for
+an idle agent with an empty editor.
+  needs    blocked on a dialog, run failed, or ended on a question
+  done     finished, nothing pending: review it
+  idle     aborted, freshly started or reloaded
+  other    (screen only) editor hidden: a menu or overlay is open
+  parked   waiting on ci_wait / wait_for: it wakes itself
+  working  running
+
+fzf keys: enter jump · ctrl-o open PR · ctrl-s send a message · ctrl-y copy
+pane id · ctrl-r /reload (idle, empty editor only) · ctrl-x close agent ·
+ctrl-n needs · ctrl-w waiting · ctrl-a all · ctrl-l refresh
+"""
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+HOME = Path.home()
+STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state"))
+STATUS_DIR = STATE / "pi-status"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "pi-agents"
+SELF = str(Path(__file__).resolve())
+ICON = {"needs": "●", "done": "✓", "idle": "○", "other": "◌", "parked": "⏳", "working": "⠿"}
+ORDER = {"needs": 0, "done": 1, "idle": 2, "other": 3, "parked": 4, "working": 5}
+FILTERS = {
+    "needs": {"needs"},
+    "waiting": {"needs", "done", "idle", "other"},
+    "all": set(ORDER),
+}
+NOTIFY_GAP = 60  # seconds between notifications for one pane
+NOTIFY_TTL = 4 * 3600  # close an unanswered notification after this long
+REGISTRY = STATE / "pi-agents" / "registry"  # one <session>.json per agent (+ .ended/.retired)
+RESUME_MAX_AGE = 14 * 86400  # registry entries older than this are not offered
+REGISTRY_TTL = 30 * 86400  # gc drops ended/retired/unseen entries after this
+OVERDUE_GRACE = int(os.environ.get("PI_AGENTS_OVERDUE_GRACE", "300"))  # seconds past give-up = overdue
+URGENCY = {"error": 0, "blocked": 1, "question": 2, "overdue": 3, "done": 4}
+
+
+def load_pr_jump():
+    path = Path(SELF).with_name("pr-jump")
+    loader = importlib.machinery.SourceFileLoader("pr_jump", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+PJ = load_pr_jump()
+sh = PJ.sh
+
+
+# ---------- screen fallback (agents without pi-status) ----------
+BORDER = re.compile(r"^\s*[─━]{5,}")
+SPINNER = re.compile(r"[\u2801-\u28ff]")
+SPIN_LINE = re.compile(r"^\s*─+\s*[\u2801-\u28ff]")  # "── ⠋ Working ───", "── ⠹ Auto-compacting..."
+DIALOG = re.compile(r"(?:esc(?:ape)?\s+(?:to\s+)?cancel|enter\s+(?:to\s+)?(?:confirm|select)|\(y/n\)|\[y/n\])", re.I)
+FOOTER = re.compile(r"↑\S*\s+↓|\d+(?:\.\d+)?%/\d")  # token counts, or a fresh session's context gauge
+PARKED = re.compile(r"/ci-wait to list or cancel|/wait-for to list or cancel|WAIT RESOLVED|⏳")
+
+
+def classify_screen(screen):
+    """Best-effort state from a pi screen: needs|idle|parked|working|other|None.
+    other: a pi footer without the editor (a menu or overlay is open)."""
+    lines = screen.splitlines()
+    bottom = lines[-14:]
+    if any(SPIN_LINE.match(line) for line in bottom):
+        return "working"
+    if any(DIALOG.search(line) for line in lines[-8:]):
+        return "needs"
+    borders = [i for i, line in enumerate(bottom) if BORDER.match(line)]
+    if len(borders) >= 2 and any(FOOTER.search(line) for line in bottom[borders[-1] + 1:]):
+        tail = "\n".join(lines[-20:])
+        return "parked" if PARKED.search(tail) else "idle"
+    if any(FOOTER.search(line) for line in bottom):
+        return "other"
+    return None
+
+
+def editor_empty(screen):
+    """True when the pi editor (between the last two borders) has no draft."""
+    lines = screen.splitlines()[-16:]
+    borders = [i for i, line in enumerate(lines) if BORDER.match(line)]
+    if len(borders) < 2:
+        return False
+    inner = lines[borders[-2] + 1:borders[-1]]
+    return all(not line.strip() for line in inner)
+
+
+def last_reply_from_session(path, limit=400_000):
+    """Last assistant text in a pi session file."""
+    text = PJ.tail(path, limit)
+    for line in reversed(text.splitlines()):
+        if '"assistant"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        m = d.get("message") or {}
+        if m.get("role") != "assistant":
+            continue
+        c = m.get("content")
+        parts = [c] if isinstance(c, str) else [p.get("text", "") for p in c or [] if p.get("type") == "text"]
+        t = "\n".join(p for p in parts if p).strip()
+        if t:
+            return t
+    return ""
+
+
+# ---------- data ----------
+def find_pi_pid(pane_pid):
+    stack, seen = [int(pane_pid)], 0
+    while stack and seen < 50:
+        pid = stack.pop(); seen += 1
+        try:
+            if Path(f"/proc/{pid}/comm").read_text().strip() == "pi":
+                return pid
+        except Exception:
+            continue
+        stack.extend(PJ.children(pid))
+    return None
+
+
+def prune():
+    """Drop state files of pi processes that are gone (pi-status, pi-panes)."""
+    cutoff = time.time() - 600
+    for d, pat in ((STATUS_DIR, "*.json"), (STATE / "pi-panes", "*")):
+        if not d.exists():
+            continue
+        for f in d.glob(pat):
+            pid = f.name.split(".")[0]
+            if pid.isdigit() and not Path(f"/proc/{pid}").exists():
+                try:
+                    if f.stat().st_mtime < cutoff:
+                        f.unlink()
+                except OSError:
+                    pass
+
+
+def load_lanes():
+    """Delegate lanes indexed two ways: open lanes by tmux window id, and the
+    newest lane of any status by (session, window name). The second index
+    covers sub-agents whose lane was closed or whose ids changed after a tmux
+    restore while the agent itself still runs."""
+    by_id, by_name = {}, {}
+    if not PJ.LANES.exists():
+        return by_id, by_name
+    for f in sorted(PJ.LANES.glob("*.json")):  # names start with a UTC stamp
+        try:
+            d = json.loads(f.read_text())
+        except Exception:
+            continue
+        if d.get("window_id") and d.get("status") in (None, "open", "running"):
+            by_id[d["window_id"]] = d
+        if d.get("session") and d.get("window"):
+            by_name[(d["session"], d["window"])] = d
+    return by_id, by_name
+
+
+def lane_for(p, by_id, by_name):
+    return by_id.get(p["wid"]) or by_name.get((p["sess"], p["wname"])) or {}
+
+
+def parent_of(lane, panes):
+    """Live pane id of a lane's coordinator: the recorded pane if it still
+    exists, else the first pane of the recorded "session:window" name."""
+    ids = {q["id"] for q in panes}
+    pp = lane.get("parent_pane") or ""
+    if pp in ids:
+        return pp
+    sess, _, win = (lane.get("parent") or "").rpartition(":")
+    for q in panes:
+        if sess and q["sess"] == sess and (q["wname"] == win or q["win"] == win):
+            return q["id"]
+    return ""
+
+
+def categorize(st):
+    if st["state"] == "blocked":
+        return "needs"
+    if st["state"] == "working":
+        return "working"
+    w = st.get("waits") or {}
+    if (w.get("ci") or 0) + (w.get("wait_for") or 0) > 0:
+        return "parked"
+    if st["state"] == "error" or (st["state"] == "done" and st.get("question")):
+        return "needs"
+    return "done" if st["state"] == "done" else "idle"
+
+
+def agents(with_prs=False, with_replies=True):
+    prune()
+    by_id, by_name = load_lanes()
+    all_panes = PJ.panes()
+    # pi started via `zsh -c "pi ..."` shares zsh's process group, so tmux reports
+    # the pane command as zsh. A live pi-status file naming the pane still counts.
+    published = {}
+    for f in STATUS_DIR.glob("*.json") if STATUS_DIR.exists() else []:
+        try:
+            st = json.loads(f.read_text())
+            if st.get("pane") and Path(f"/proc/{int(st['pid'])}").exists():
+                published[st["pane"]] = int(st["pid"])
+        except Exception:
+            continue
+    out = []
+    for p in all_panes:
+        if p["cmd"] != "pi" and p["id"] not in published:
+            continue
+        pid = find_pi_pid(p["pid"]) or published.get(p["id"])
+        a = dict(p, pi_pid=pid, exact=False, why="", waits=[], last="", since=None, session=None)
+        st = None
+        if pid:
+            try:
+                st = json.loads((STATUS_DIR / f"{pid}.json").read_text())
+            except Exception:
+                st = None
+        if st:
+            a["exact"] = True
+            a["pi_cwd"] = st.get("cwd")
+            a["question"] = bool(st.get("question"))
+            a["wait_items"] = wait_items(st)
+            a["cat"] = categorize(st)
+            a["state"] = st["state"]
+            a["since"] = st.get("since", 0) / 1000
+            a["last"] = st.get("last") or ""
+            a["waits"] = (st.get("waits") or {}).get("labels") or []
+            a["session"] = st.get("session_file")
+            a["why"] = (st.get("prompt") or {}).get("title") or st.get("error") or ("asked a question" if st.get("question") and st["state"] == "done" else "")
+            late = [w for w in a["wait_items"] if w.get("overdue")]
+            if a["cat"] == "parked" and late:
+                a["cat"], a["overdue"] = "needs", True
+                a["why"] = f"wait overdue: {late[0]['label']}"
+        else:
+            screen = sh("tmux", "capture-pane", "-p", "-J", "-t", p["id"])
+            cat = classify_screen(screen)
+            if cat is None:
+                continue
+            a["cat"], a["state"] = cat, cat
+            if cat == "other":
+                a["why"] = "editor hidden: a menu or overlay is open"
+            a["session"] = PJ.pi_session_file(p["pid"])
+            if a["session"]:
+                try:
+                    a["since"] = os.path.getmtime(a["session"])
+                except OSError:
+                    pass
+                if with_replies:
+                    a["last"] = last_reply_from_session(a["session"])
+        lane = lane_for(p, by_id, by_name)
+        a["parent"] = (lane.get("parent") or "").split(":")[-1]
+        a["parent_pane"] = parent_of(lane, all_panes) if lane else ""
+        a["task"] = lane.get("task") or ""
+        out.append(a)
+    if with_prs and out:
+        try:
+            rows = PJ.build()
+            best = {}
+            for s, pr, pane, _rank in rows:
+                if pane is not None and s > best.get(pane["id"], (0, None))[0]:
+                    best[pane["id"]] = (s, pr)
+            for a in out:
+                if a["id"] in best and best[a["id"]][0] >= 10:
+                    a["pr"] = best[a["id"]][1]
+        except Exception:
+            pass
+    now = time.time()
+    out.sort(key=lambda a: (ORDER[a["cat"]], -(now - (a["since"] or now))))
+    sync_registry(out)
+    return out
+
+
+# ---------- waits ----------
+TIMER = re.compile(r"""date\s+(?:-u\s+)?-d\s*(?:'([^']+)'|"([^"]+)")""")
+
+
+def timer_target(command):
+    """Epoch a `[ "$(date +%s)" -ge "$(date -d '13:05' +%s)" ]` style wait fires at."""
+    m = TIMER.search(command or "")
+    if not m:
+        return None
+    out = sh("date", "-d", m.group(1) or m.group(2), "+%s").strip()
+    return int(out) if out.isdigit() else None
+
+
+def wait_items(st, now=None):
+    now = now or time.time()
+    items = []
+    for w in (st.get("waits") or {}).get("items") or []:
+        it = dict(w)
+        since, deadline = w.get("since"), w.get("deadline")
+        it["age"] = now - since / 1000 if since else None
+        it["left"] = deadline / 1000 - now if deadline else None
+        it["overdue"] = bool(deadline) and now > deadline / 1000 + OVERDUE_GRACE
+        it["fires"] = timer_target(w.get("command")) if w.get("command") else None
+        items.append(it)
+    return items
+
+
+def clock(ts):
+    same_day = time.localtime(ts)[:3] == time.localtime()[:3]
+    return time.strftime("%H:%M" if same_day else "%a %H:%M", time.localtime(ts))
+
+
+def wait_text(it):
+    bits = []
+    if it.get("age") is not None:
+        bits.append(ago(time.time() - it["age"]).strip())
+    if it.get("overdue"):
+        bits.append(f"OVERDUE since {clock(time.time() + it['left'])}")
+    elif it.get("fires"):
+        bits.append(f"fires {clock(it['fires'])}")
+    elif it.get("left") is not None:
+        bits.append(f"gives up {clock(time.time() + it['left'])}")
+    return f"{it['label']} ({', '.join(bits)})" if bits else it["label"]
+
+
+# ---------- registry ----------
+def session_key(path):
+    name = Path(path).name
+    return name[:-6] if name.endswith(".jsonl") else name
+
+
+def sync_registry(rows):
+    """Refresh the registry entry of every live agent (the pi-status extension
+    seeds it at session start and tombstones a deliberate exit)."""
+    try:
+        REGISTRY.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    for a in rows:
+        if not a.get("session"):
+            continue
+        key = session_key(a["session"])
+        f = REGISTRY / f"{key}.json"
+        try:
+            old = json.loads(f.read_text())
+        except Exception:
+            old = {}
+        new = dict(old, key=key, session_file=a["session"], cwd=a.get("pi_cwd") or old.get("cwd") or a.get("cwd"),
+                   sess=a["sess"], win=a["win"], wname=a["wname"], pane=a["id"], parent=a.get("parent") or "",
+                   state=a["state"], cat=a["cat"], last=one_line(a.get("last") or old.get("last") or "", 200),
+                   seen=time.time())
+        if a.get("pr"):
+            new["pr"] = a["pr"]["number"]
+        try:
+            tmp = f.with_name(f"{key}.json.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(new))
+            tmp.replace(f)
+        except OSError:
+            pass
+
+
+def registry():
+    out = []
+    for f in sorted(REGISTRY.glob("*.json")) if REGISTRY.exists() else []:
+        try:
+            d = json.loads(f.read_text())
+        except Exception:
+            continue
+        key = f.name[:-5]
+        d["key"] = key
+        d["ended"] = (REGISTRY / f"{key}.ended").exists()
+        d["retired"] = (REGISTRY / f"{key}.retired").exists()
+        seen = d.get("seen") or 0
+        d["seen"] = seen / 1000 if seen > 1e11 else seen  # the extension writes ms
+        out.append(d)
+    return out
+
+
+FINISHED = {"done", "idle"}  # vanished like this: most likely closed on purpose
+
+
+def resumable(rows=None, finished=False):
+    """Registry entries whose pi is gone without a deliberate exit. By default
+    only those that vanished with work in flight (working, parked, blocked or
+    asking you): a finished agent whose window was killed - by you, or by a
+    coordinator closing its sub-agents - stays closed. finished=True offers
+    those too. A delegate lane marked closed is never offered."""
+    rows = agents(with_replies=False) if rows is None else rows
+    live = {session_key(a["session"]) for a in rows if a.get("session")}
+    _, lanes = load_lanes()
+    now = time.time()
+    out = [d for d in registry()
+           if not d["ended"] and not d["retired"] and d["key"] not in live
+           and d.get("session_file") and Path(d["session_file"]).exists()
+           and now - d["seen"] < RESUME_MAX_AGE
+           and (finished or d.get("cat") not in FINISHED)
+           and (lanes.get((d.get("sess"), d.get("wname"))) or {}).get("status") != "closed"]
+    return sorted(out, key=lambda d: -d["seen"])
+
+
+def resume_line(d):
+    return (f"{d['key'][-8:]}  {ago(d['seen'])}  {(d.get('sess') or '?') + ':' + (d.get('wname') or '?'):<40}  "
+            f"{d.get('cat') or d.get('state') or '?':<8} · {one_line(d.get('last'), 100)}")
+
+
+def resume_one(d):
+    """Reopen one registry entry in a new tmux window; returns the pane id."""
+    sess = d.get("sess") or "pi"
+    name = d.get("wname") or "pi"
+    cwd = d.get("cwd") if d.get("cwd") and Path(d["cwd"]).is_dir() else str(HOME)
+    if subprocess.run(["tmux", "has-session", "-t", f"={sess}"], capture_output=True).returncode == 0:
+        pane = sh("tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={sess}:", "-n", name, "-c", cwd).strip()
+    else:
+        pane = sh("tmux", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", sess, "-n", name, "-c", cwd).strip()
+    if not pane:
+        return None
+    # Typed into the interactive shell so pi is the foreground job (tmux then
+    # reports the pane command as pi) and the shell stays when pi exits.
+    subprocess.run(["tmux", "send-keys", "-t", pane, "-l", "--", f"pi --session {shlex.quote(d['session_file'])}"])
+    subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
+    return pane
+
+
+def resume(args):
+    cands = resumable(finished="--any" in args)
+    if "--list" in args or "--json" in args:
+        if "--json" in args:
+            print(json.dumps(cands, indent=1))
+        else:
+            print("\n".join(resume_line(d) for d in cands) or "nothing to resume")
+        return 0
+    keys = [x for x in args if not x.startswith("-")]
+    if "--all" in args:
+        chosen = cands
+    elif keys:
+        chosen = [d for d in cands if any(d["key"].endswith(k) or d["key"].startswith(k) or d.get("wname") == k
+                                          or d.get("session_file") == k for k in keys)]
+        if not chosen:
+            print(f"no resumable agent matches {' '.join(keys)}", file=sys.stderr)
+            return 1
+    else:
+        if not cands:
+            print("nothing to resume"); return 0
+        lines = [resume_line(d) for d in cands]
+        if sys.stdin.isatty():
+            res = subprocess.run(["fzf", "--multi", "--prompt", "resume> ", "--height", "60%"],
+                                 input="\n".join(lines), stdout=subprocess.PIPE, text=True)
+        else:
+            res = subprocess.run(["wofi", "--dmenu", "-i", "--prompt", "Resume pi agent", "--width", "1400",
+                                  "--cache-file", "/dev/null"], input="\n".join(lines), stdout=subprocess.PIPE, text=True)
+        picked = [x for x in res.stdout.splitlines() if x in lines]
+        chosen = [cands[lines.index(x)] for x in picked]
+    for d in chosen:
+        pane = resume_one(d)
+        print(f"resumed {d['key']} -> {d.get('sess')}:{d.get('wname')} {pane or 'FAILED'}")
+    return 0
+
+
+# ---------- retire ----------
+def git(cwd, *args):
+    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def retire_blockers(a, rows):
+    """Reasons closing this agent could lose work or interrupt it."""
+    out = []
+    if a["cat"] == "working":
+        out.append("still working")
+    if a["cat"] == "parked" or a.get("overdue"):
+        out.append("waiting on " + ", ".join(w["label"] for w in a.get("wait_items") or []) if a.get("wait_items")
+                   else "waiting on " + ", ".join(a.get("waits") or ["a wait"]))
+    kids = [r for r in rows if r.get("parent_pane") == a["id"] and r["id"] != a["id"]]
+    if kids:
+        out.append(f"coordinates {len(kids)} live sub-agent(s): " + ", ".join(k["wname"] for k in kids))
+    cwd = a.get("pi_cwd") or a.get("cwd")
+    if cwd and Path(cwd).is_dir() and git(cwd, "rev-parse", "--show-toplevel"):
+        dirty = [x for x in (git(cwd, "status", "--porcelain") or "").splitlines() if x.strip()]
+        if dirty:
+            out.append(f"{len(dirty)} uncommitted/untracked file(s) in {cwd}")
+        n = (git(cwd, "rev-list", "--count", "HEAD", "--not", "--remotes") or "0").strip()
+        if n.isdigit() and int(n):
+            out.append(f"{n} unpushed commit(s) in {cwd}")
+    if a.get("pr"):
+        out.append(f"PR #{a['pr']['number']} is open")
+    return out
+
+
+def mark_retired(a):
+    if a.get("session"):
+        REGISTRY.mkdir(parents=True, exist_ok=True)
+        (REGISTRY / f"{session_key(a['session'])}.retired").write_text(time.strftime("%FT%T%z\n"))
+
+
+def close_pane(pane_id):
+    n = sh("tmux", "display", "-p", "-t", pane_id, "#{window_panes}").strip()
+    subprocess.run(["tmux", "kill-window" if n == "1" else "kill-pane", "-t", pane_id], capture_output=True)
+
+
+def retire(pane_id, force=False, rows=None):
+    rows = agents(with_prs=True, with_replies=False) if rows is None else rows
+    a = next((x for x in rows if x["id"] == pane_id), None)
+    if not a:
+        print(f"{pane_id}: no pi agent in that pane", file=sys.stderr)
+        return 2
+    blockers = retire_blockers(a, rows)
+    if blockers and not force:
+        print(f"not retiring {a['sess']}:{a['wname']}:")
+        print("\n".join(f"  - {b}" for b in blockers))
+        print("  (--force closes it anyway)")
+        return 1
+    mark_retired(a)
+    forget(pane_id)
+    close_pane(pane_id)
+    print(f"retired {a['sess']}:{a['wname']} ({pane_id})" + (" despite: " + "; ".join(blockers) if blockers else ""))
+    return 0
+
+
+def retire_candidates(rows=None):
+    rows = agents(with_prs=True, with_replies=False) if rows is None else rows
+    return [a for a in rows if a["cat"] in ("done", "idle") and not a.get("question") and not retire_blockers(a, rows)]
+
+
+# ---------- gc ----------
+def gc(apply=False):
+    acts = []
+    fmt_ = "#{pane_id}\t#{pane_dead}\t#{session_name}:#{window_index}.#{pane_index}\t#{window_name}"
+    for line in sh("tmux", "list-panes", "-a", "-F", fmt_).splitlines():
+        f = line.split("\t")
+        if len(f) == 4 and f[1] == "1":
+            acts.append((f"dead pane {f[0]} {f[2]} {f[3]}", lambda pid=f[0]: close_pane(pid)))
+    now = time.time()
+    for d in registry():
+        if (d["ended"] or d["retired"] or now - d["seen"] > RESUME_MAX_AGE) and now - d["seen"] > REGISTRY_TTL:
+            def drop(key=d["key"]):
+                for ext in (".json", ".ended", ".retired"):
+                    (REGISTRY / f"{key}{ext}").unlink(missing_ok=True)
+            acts.append((f"registry {d['key']} (last seen {ago(d['seen']).strip()} ago)", drop))
+    for what, fn in acts:
+        print(("removing " if apply else "would remove ") + what)
+        if apply:
+            fn()
+    if not acts:
+        print("nothing to clean")
+    return 0
+
+
+# ---------- inbox ----------
+def urgency(a):
+    if a.get("overdue"):
+        return URGENCY["overdue"]
+    if a["state"] in ("error", "blocked"):
+        return URGENCY[a["state"]]
+    if a["cat"] == "needs":
+        return URGENCY["question"]
+    if a["cat"] == "done":
+        return URGENCY["done"]
+    return None
+
+
+def inbox(rows=None):
+    rows = agents(with_replies=False) if rows is None else rows
+    items = [a for a in rows if urgency(a) is not None]
+    return sorted(items, key=lambda a: (urgency(a), a["since"] or 0))
+
+
+def next_agent():
+    items = inbox()
+    if not items:
+        subprocess.run(["notify-send", "-a", "pi-agents", "-u", "low", "-t", "2000", "π inbox empty",
+                        "No agent needs you."])
+        return None
+    CACHE.mkdir(parents=True, exist_ok=True)
+    cursor = CACHE / "inbox-last"
+    last = cursor.read_text().strip() if cursor.exists() else ""
+    ids = [a["id"] for a in items]
+    pick = ids[(ids.index(last) + 1) % len(ids)] if last in ids else ids[0]
+    cursor.write_text(pick)
+    jump_to(pick)
+    return pick
+
+
+# ---------- digest ----------
+def digest_actionable(head):
+    """Anything in the head line worth a notification (needs, done, retire, resume)?"""
+    m = re.search(r"(\d+) need you, (\d+) done, .*; (\d+) safe to retire; (\d+) resumable", head)
+    return bool(m) and any(int(x) for x in m.groups())
+
+
+
+def digest(rows=None, resum=None):
+    rows = agents(with_prs=True) if rows is None else rows
+    resum = resumable(rows) if resum is None else resum
+    needs = [a for a in rows if a["cat"] == "needs"]
+    done = [a for a in rows if a["cat"] == "done"]
+    retirable = [a for a in done + [a for a in rows if a["cat"] == "idle"]
+                 if not a.get("question") and not retire_blockers(a, rows)]
+    count = {c: sum(1 for a in rows if a["cat"] == c) for c in ORDER}
+    head = (f"{len(rows)} agents: {len(needs)} need you, {len(done)} done, {count['parked']} parked, "
+            f"{count['working']} working; {len(retirable)} safe to retire; {len(resum)} resumable")
+    out = [f"# Pi agents {time.strftime('%F %H:%M')}", "", head]
+
+    def section(title, items, line):
+        if items:
+            out.extend(["", f"## {title} ({len(items)})"] + [line(x) for x in items])
+
+    def row(a):
+        pr = f" PR #{a['pr']['number']}[{PJ.pr_badges(a['pr'])}]" if a.get("pr") else ""
+        why = f" - {one_line(a['why'], 80)}" if a.get("why") else ""
+        return f"- {a['wname']} ({a['sess']}:{a['win']}, {ago(a['since']).strip()}){pr}{why}: {one_line(a['last'], 160)}"
+    section("Needs you", needs, row)
+    section("Done, review", done, row)
+    section("Safe to retire", retirable, lambda a: f"- {a['wname']} ({a['id']}): pi-agents retire {a['id']}")
+    section("Resumable", resum, lambda d: f"- {d.get('sess')}:{d.get('wname')} ({ago(d['seen']).strip()} ago): pi-agents resume {d['key'][-8:]}")
+    return "\n".join(out), head
+
+
+def ago(ts):
+    if not ts:
+        return "   ?"
+    s = max(0, time.time() - ts)
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return f"{int(s // n):>3}{unit}"
+    return f"{int(s):>3}s"
+
+
+def one_line(text, n):
+    t = re.sub(r"\s+", " ", text or "").strip()
+    return t if len(t) <= n else t[: n - 1] + "…"
+
+
+def fmt(a):
+    mark = "" if a["exact"] else "?"
+    loc = f"{a['sess']}:{a['win']}.{a['pane']}"
+    depth = a.get("depth", 0)
+    name = ("  " * (depth - 1) + "└ " if depth else "") + a["wname"]
+    bits = [f"{ICON[a['cat']]} {a['cat'] + mark:<8}", ago(a["since"]), f"{loc:<26}", f"{name[:28]:<28}"]
+    extra = []
+    if a.get("parent") and not depth:
+        extra.append(f"↖{a['parent'][:20]}")
+    if a.get("pr"):
+        badge = PJ.pr_badges(a["pr"])
+        extra.append(f"#{a['pr']['number']}" + (f"[{badge}]" if badge else ""))
+    if a["cat"] == "parked" and a.get("wait_items"):
+        extra.append("waits: " + ", ".join(wait_text(w) for w in a["wait_items"][:2]))
+    elif a["cat"] == "parked" and a["waits"]:
+        extra.append("waits: " + ", ".join(a["waits"][:2]))
+    if a.get("retire_ok"):
+        extra.append("⌫ retire-ok")
+    if a["why"]:
+        extra.append(f"«{one_line(a['why'], 60)}»")
+    bits.append(" ".join(extra))
+    bits.append("· " + one_line(a["last"], 140))
+    return "  ".join(b for b in bits if b)
+
+
+def group(rows):
+    """Nest delegate sub-agents under their coordinator when both are shown.
+
+    Input is sorted by urgency. A family is placed where its most urgent member
+    would sort, coordinator first, then its children in their own order.
+    Children whose coordinator is not in the list stay top-level (with ↖)."""
+    shown = {a["id"] for a in rows}
+    kids = {}
+    for a in rows:
+        pp = a.get("parent_pane")
+        if pp and pp in shown and pp != a["id"]:
+            kids.setdefault(pp, []).append(a)
+    nested = {a["id"] for v in kids.values() for a in v}
+    out, placed = [], set()
+
+    def emit(a, depth):
+        if a["id"] in placed:
+            return
+        placed.add(a["id"])
+        out.append(dict(a, depth=depth))
+        for k in kids.get(a["id"], []):
+            emit(k, depth + 1)
+
+    def root(a, seen=()):
+        pp = a.get("parent_pane")
+        if a["id"] in nested and a["id"] not in seen:
+            parent = next(x for x in rows if x["id"] == pp)
+            return root(parent, seen + (a["id"],))
+        return a
+
+    for a in rows:
+        emit(root(a), 0)
+    for a in rows:  # anything left by a parent cycle
+        emit(a, 0)
+    return out
+
+
+def rows_for(filt, with_prs=True):
+    keep = FILTERS.get(filt, FILTERS["waiting"])
+    rows = agents(with_prs=with_prs)
+    if with_prs:  # PR state is known: flag finished agents that are safe to close
+        for a in rows:
+            if a["cat"] in ("done", "idle") and not a.get("question"):
+                a["retire_ok"] = not retire_blockers(a, rows)
+    return group([a for a in rows if a["cat"] in keep])
+
+
+def find_pane(pane_id):
+    return next((p for p in PJ.panes() if p["id"] == pane_id), None)
+
+
+# ---------- actions ----------
+def act(action, pane_id):
+    p = find_pane(pane_id)
+    if not p:
+        print(f"pane {pane_id} is gone"); return
+    screen = sh("tmux", "capture-pane", "-p", "-J", "-t", pane_id)
+    if action == "pr":
+        a = next((x for x in agents(with_prs=True, with_replies=False) if x["id"] == pane_id), None)
+        if a and a.get("pr"):
+            subprocess.Popen(["xdg-open", a["pr"]["url"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.run(["notify-send", "-a", "pi-agents", "pi-agents", f"No PR matched {p['wname']}"])
+    elif action == "copy":
+        subprocess.run(["wl-copy", pane_id])
+    elif action == "send":
+        print(f"Message to {p['sess']}:{p['win']}.{p['pane']} {p['wname']} (empty = cancel):")
+        if not editor_empty(screen):
+            print("  note: the editor has a draft; your text is appended to it.")
+        try:
+            msg = input("> ").strip()
+        except EOFError:
+            msg = ""
+        if msg:
+            subprocess.run(["tmux", "send-keys", "-t", pane_id, "-l", "--", msg])
+            subprocess.run(["tmux", "send-keys", "-t", pane_id, "Enter"])
+    elif action == "reload":
+        cat = classify_screen(screen)
+        if cat in ("idle", "parked") and editor_empty(screen):
+            subprocess.run(["tmux", "send-keys", "-t", pane_id, "-l", "--", "/reload"])
+            subprocess.run(["tmux", "send-keys", "-t", pane_id, "Enter"])
+        else:
+            subprocess.run(["notify-send", "-a", "pi-agents", "pi-agents",
+                            f"Not reloading {p['wname']}: busy or the editor has a draft"])
+    elif action in ("kill", "retire"):
+        rows = agents(with_prs=True, with_replies=False)
+        a = next((x for x in rows if x["id"] == pane_id), None)
+        blockers = retire_blockers(a, rows) if a else []
+        print(f"Retire agent {p['sess']}:{p['win']}.{p['pane']} {p['wname']}?")
+        print("\n".join(f"  - {b}" for b in blockers) or "  safe: idle, git clean and pushed, no open PR")
+        want = "force" if blockers else "y"
+        try:
+            ans = input(f"Type {want} to close it: ").strip()
+        except EOFError:
+            ans = ""
+        if ans == want and a:
+            retire(pane_id, force=bool(blockers), rows=rows)
+        elif ans == want:
+            close_pane(pane_id)
+    elif action == "preview":
+        a = next((x for x in agents(with_replies=True) if x["id"] == pane_id), None)
+        if a:
+            print(f"{ICON[a['cat']]} {a['cat']}{'' if a['exact'] else ' (from screen)'} · {a['state']} · idle {ago(a['since']).strip()}")
+            if a["why"]:
+                print(f"why: {a['why']}")
+            if a["waits"]:
+                print("waits: " + ", ".join(a["waits"]))
+            if a.get("task"):
+                print("task: " + one_line(a["task"], 200))
+            print("─" * 60)
+        lines = int(os.environ.get("FZF_PREVIEW_LINES", "40"))
+        cap = sh("tmux", "capture-pane", "-e", "-p", "-J", "-t", pane_id).rstrip("\n").splitlines()
+        print("\n".join(cap[-max(5, lines - 6):]))
+
+
+def fzf(filt):
+    me = shlex.quote(SELF)
+    cmd = [
+        "fzf", "--ansi", "--no-sort", "--delimiter", "\t", "--with-nth", "2..",
+        "--prompt", f"pi [{filt}]> ", "--height", "100%", "--layout", "reverse",
+        "--header", "enter jump · ^o PR · ^s send · ^y copy · ^r reload · ^x retire · ^n needs ^w waiting ^a all ^l refresh",
+        "--preview", f"{me} _act preview {{1}}", "--preview-window", "down,55%,nowrap",
+        "--bind", f"ctrl-o:execute-silent({me} _act pr {{1}})",
+        "--bind", f"ctrl-y:execute-silent({me} _act copy {{1}})",
+        "--bind", f"ctrl-s:execute({me} _act send {{1}})+reload({me} _rows {filt})",
+        "--bind", f"ctrl-r:execute-silent({me} _act reload {{1}})+reload({me} _rows {filt})",
+        "--bind", f"ctrl-x:execute({me} _act retire {{1}})+reload({me} _rows {filt})",
+        "--bind", f"ctrl-n:reload({me} _rows needs)+change-prompt(pi [needs]> )",
+        "--bind", f"ctrl-w:reload({me} _rows waiting)+change-prompt(pi [waiting]> )",
+        "--bind", f"ctrl-a:reload({me} _rows all)+change-prompt(pi [all]> )",
+        "--bind", f"ctrl-l:reload({me} _rows {filt})",
+    ]
+    rows = rows_for(filt)
+    menu = "\n".join(f"{a['id']}\t{fmt(a)}" for a in rows)
+    res = subprocess.run(cmd, input=menu, stdout=subprocess.PIPE, text=True)
+    if res.returncode or not res.stdout.strip():
+        return
+    pane_id = res.stdout.split("\t", 1)[0].strip()
+    forget(pane_id)
+    p = find_pane(pane_id)
+    if p:
+        PJ.jump(p, from_terminal=bool(os.environ.get("TMUX")))
+
+
+def wofi(filt):
+    rows = rows_for(filt)
+    if not rows:
+        subprocess.run(["notify-send", "-a", "pi-agents", "Pi agents", f"No agents in '{filt}'."])
+        return
+    lines = [fmt(a) for a in rows]
+    res = subprocess.run(["wofi", "--dmenu", "-i", "--prompt", f"Pi agents ({filt})", "--width", "1500",
+                          "--lines", "20", "--cache-file", "/dev/null"],
+                         input="\n".join(lines), stdout=subprocess.PIPE, text=True)
+    choice = res.stdout.rstrip("\n")
+    if res.returncode or choice not in lines:
+        return
+    jump_to(rows[lines.index(choice)]["id"])
+
+
+def waybar():
+    rows = agents(with_prs=False, with_replies=False)
+    for a in rows:  # an overdue wait notifies once per wait
+        if a.get("overdue"):
+            late = next(w for w in a["wait_items"] if w.get("overdue"))
+            stamp = CACHE / f"overdue-{a['id'].lstrip('%')}-{late.get('deadline')}"
+            if not stamp.exists():
+                CACHE.mkdir(parents=True, exist_ok=True)
+                stamp.touch()
+                subprocess.Popen([SELF, "notify", a["id"], "overdue", a["why"]], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    count = {c: sum(1 for a in rows if a["cat"] == c) for c in ORDER}
+    needs, done = count["needs"], count["done"]
+    text = f"π {needs}" if needs else "π"
+    if done:
+        text += f" ✓{done}"
+    tip = [f"{len(rows)} agents: " + ", ".join(f"{count[c]} {c}" for c in ORDER if count[c])]
+    gone = len(resumable(rows))
+    if gone:
+        tip.append(f"{gone} resumable (pi-agents resume)")
+    for a in rows:
+        if a["cat"] in ("needs", "done"):
+            tip.append(f"{ICON[a['cat']]} {a['wname'][:30]} ({a['sess']}) {ago(a['since']).strip()}"
+                       + (f" - {one_line(a['why'], 50)}" if a["why"] else ""))
+    cls = "needs" if needs else "done" if done else "quiet"
+    print(json.dumps({"text": text, "tooltip": "\n".join(tip[:25]).replace("&", "&amp;").replace("<", "&lt;"),
+                      "class": cls, "alt": cls}))
+
+
+def pane_in_view(pane_id):
+    """Is the operator looking at this pane right now?"""
+    try:
+        active = json.loads(sh("hyprctl", "activewindow", "-j") or "{}").get("pid")
+    except Exception:
+        return False
+    if not active:
+        return False
+    for line in sh("tmux", "list-clients", "-F", "#{client_pid}\t#{pane_id}").splitlines():
+        cpid, cur = line.split("\t")
+        if cur == pane_id and active in PJ.ancestors(int(cpid)):
+            return True
+    return False
+
+
+# ---------- notification queue (newest last) ----------
+def _queue(update=None):
+    """Read the pending-notification list under a lock; update(list) -> list rewrites it."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    path = CACHE / "notifications.json"
+    with open(CACHE / "notifications.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            items = json.loads(path.read_text())
+        except Exception:
+            items = []
+        if update:
+            items = update(items)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(items))
+            tmp.replace(path)
+        return items
+
+
+def close_notification(nid):
+    subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
+                    "--object-path", "/org/freedesktop/Notifications",
+                    "--method", "org.freedesktop.Notifications.CloseNotification", str(nid)],
+                   capture_output=True)
+
+
+def forget(pane_id):
+    """Drop a pane's queued notifications and close them on screen."""
+    gone = []
+    _queue(lambda items: [i for i in items if i["pane"] != pane_id or gone.append(i)])
+    for i in gone:
+        close_notification(i["nid"])
+
+
+def jump_to(pane_id):
+    """Jump to a pane and clear its notifications; False when the pane is gone."""
+    forget(pane_id)
+    p = find_pane(pane_id)
+    if not p:
+        return False
+    PJ.jump(p, from_terminal=False)
+    return True
+
+
+def jump_last():
+    for item in reversed(_queue()):
+        if jump_to(item["pane"]):
+            return
+    wofi("needs")
+
+
+def notify(pane_id, kind, text):
+    subprocess.run(["pkill", "-RTMIN+9", "waybar"], capture_output=True)
+    p = find_pane(pane_id)
+    if not p or pane_in_view(pane_id):
+        return
+    CACHE.mkdir(parents=True, exist_ok=True)
+    stamp = CACHE / f"notified-{pane_id.lstrip('%')}"
+    if stamp.exists() and time.time() - stamp.stat().st_mtime < NOTIFY_GAP:
+        return
+    stamp.touch()
+    title = {"input": "waiting for input", "error": "run failed", "question": "asks you", "done": "finished",
+             "overdue": "wait overdue"}.get(kind, kind)
+    level = "critical" if kind in ("input", "error") else "normal"
+    # -p prints the id first; with --wait the chosen action (if any) follows.
+    # "default" is a click on the body (swaync/dunst), "jump" the button.
+    proc = subprocess.Popen(["notify-send", "-a", "pi-agents", "-u", level, "-p", "--wait",
+                             "-A", "default=Jump", "-A", "jump=Jump",
+                             f"π {p['wname']} {title}", f"{p['sess']}:{p['win']}.{p['pane']}\n{text}"],
+                            stdout=subprocess.PIPE, text=True)
+    nid = (proc.stdout.readline() or "").strip()
+    if nid.isdigit():
+        forget(pane_id)  # an older notification for this pane is superseded
+        _queue(lambda items: items + [{"pane": pane_id, "nid": int(nid), "t": time.time()}])
+    try:
+        action = proc.communicate(timeout=NOTIFY_TTL)[0].strip()
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        action = ""
+        if nid.isdigit():
+            close_notification(nid)
+    if nid.isdigit():
+        _queue(lambda items: [i for i in items if i["nid"] != int(nid)])
+    if action in ("jump", "default") and not jump_to(pane_id):
+        subprocess.run(["notify-send", "-a", "pi-agents", "-u", "low", f"π {p['wname']}",
+                        f"Agent pane {pane_id} is closed."])
+
+
+def main():
+    args = sys.argv[1:]
+    filt = "waiting"
+    if "--filter" in args:
+        i = args.index("--filter"); filt = args[i + 1]; del args[i:i + 2]
+    if filt not in FILTERS:
+        sys.exit(f"unknown filter {filt}; one of {', '.join(FILTERS)}")
+    if args[:1] == ["_rows"]:
+        f = args[1] if len(args) > 1 else filt
+        for a in rows_for(f):
+            print(f"{a['id']}\t{fmt(a)}")
+    elif args[:1] == ["_act"]:
+        act(args[1], args[2])
+    elif args[:1] == ["waybar"]:
+        waybar()
+    elif args[:1] == ["notify"]:
+        notify(args[1], args[2], args[3] if len(args) > 3 else "")
+    elif args[:1] == ["jump-last"]:
+        jump_last()
+    elif args[:1] == ["next"]:
+        next_agent()
+    elif args[:1] == ["forget"]:
+        forget(args[1])
+    elif args[:1] == ["retire"]:
+        if "--candidates" in args:
+            for a in retire_candidates():
+                print(f"{a['id']}\t{a['sess']}:{a['win']}\t{a['wname']}")
+        else:
+            sys.exit(retire(args[1], force="--force" in args))
+    elif args[:1] == ["resume"]:
+        sys.exit(resume(args[1:]))
+    elif args[:1] == ["gc"]:
+        sys.exit(gc(apply="--apply" in args))
+    elif args[:1] == ["digest"]:
+        text, head = digest()
+        out = STATE / "pi-agents" / "digest.md"  # the latest, for Hermes or a glance
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text + "\n")
+        if "--notify" in args and digest_actionable(head):
+            subprocess.run(["notify-send", "-a", "pi-agents", "-u", "low", "π digest", head])
+        print(text)
+    elif args[:1] == ["popup"]:
+        subprocess.Popen(["terminal", "--class", "dotfiles.pi-agents", "--title", "Pi agents", "-e", SELF, "--fzf", "--filter", filt],
+                         start_new_session=True)
+    elif "--list" in args:
+        rows = rows_for(filt)
+        if "--json" in args:
+            print(json.dumps([{k: v for k, v in a.items() if k in ("id", "sess", "win", "pane", "wname", "cat", "state", "exact", "since", "why", "waits", "parent", "parent_pane", "depth", "last")}
+                              | ({"pr": a["pr"]["number"]} if a.get("pr") else {}) for a in rows], indent=1))
+        else:
+            print("\n".join(fmt(a) for a in rows))
+    elif "--fzf" in args:
+        fzf(filt)
+    elif "-h" in args or "--help" in args:
+        print(__doc__)
+    else:
+        wofi(filt)
+
+
+if __name__ == "__main__":
+    main()

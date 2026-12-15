@@ -337,45 +337,15 @@ export function createFailover(deps: FailoverDeps) {
 	/** Called before each turn while switched. Returns true when switched back. */
 	async function onTurnStart(current?: Target): Promise<boolean> {
 		if (!state.enabled || state.pinned) return false;
-		const tracked = state.original ?? current;
+		// Never follow quota-pressure preferences. Only recover from an actual
+		// exhaustion-triggered failover; a healthy selected model stays selected.
+		const tracked = state.original;
 		if (!tracked) return false;
 		const t = now();
 		if (t - state.lastPollAt < RECOVERY_POLL_MS) return false;
 		state.lastPollAt = t;
 		const answer = await deps.fetchRoute(tracked.model, (state.current ?? current)?.provider);
 		if (!answer) return false;
-		if (state.pressureDriven && state.original) {
-			const preferred = answer.preferred;
-			if (preferred && preferred.provider !== (state.current ?? current)?.provider) {
-				const previous = state.current ?? current;
-				const previousCandidate = answer.candidates.find(c => c.provider === previous?.provider);
-				const target = { provider: preferred.provider, model: preferred.model };
-				if (await deps.setModel(target)) {
-					state.current = target;
-					if (target.provider === state.original?.provider) {
-						const original = state.original;
-						state.original = null;
-						state.pressureDriven = false;
-						deps.notify(backLine(original), "info");
-					} else {
-						const pressure = (c: Candidate | undefined) => typeof c?.pressure === "number" ? c.pressure.toPrecision(2) : "?";
-						deps.notify(`↪ switched to ${target.provider}/${target.model}: quota pressure (${pressure(preferred)} vs ${pressure(previousCandidate)} perishable headroom)`, "info");
-					}
-				}
-			}
-			return false;
-		}
-		if (!state.original) {
-			const preferred = answer.preferred;
-			if (!preferred || preferred.provider === (current?.provider ?? "")) return false;
-			const target = { provider: preferred.provider, model: preferred.model };
-			if (!(await deps.setModel(target))) return false;
-			state.original = current ?? null;
-			state.current = target;
-			state.pressureDriven = true;
-			deps.notify(`↪ switched to ${target.provider}/${target.model}: quota pressure ${(preferred.pressure ?? 0).toPrecision(2)}; spend this reset window before it expires`, "info");
-			return true;
-		}
 		const anthropic = answer.candidates.find((c) => c.provider === ANTHROPIC);
 		const routable = anthropic?.routable === true;
 		const confirmed = routable && state.lastPollRoutable;
@@ -538,7 +508,8 @@ export default function llmFailover(pi: ExtensionAPI) {
 		enabled: core.state.enabled, pinned: core.state.pinned,
 		waitingSince: core.state.waitingSince, original: core.state.original,
 		current: core.state.current, pressureDriven: core.state.pressureDriven,
-		pinScope: "proactive pressure routing only; exhaustion failover remains enabled",
+		pinScope: "automatic recovery only; exhaustion failover remains enabled",
+		switchPolicy: "exhaustion-only; quota-pressure routing disabled",
 	}));
 
 	async function handleFailed(message: AssistantLike, ctx: ExtensionContext): Promise<void> {

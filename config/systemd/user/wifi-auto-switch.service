@@ -1,0 +1,8 @@
+[Unit]
+Description=Return from phone hotspot to preferred Wi-Fi
+ConditionPathExists=%h/.config/wifi-auto-switch.json
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/wifi-auto-switch
+TimeoutStartSec=100

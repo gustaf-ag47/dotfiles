@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Keyboard-first NetworkManager launcher.
+
+  network-menu [wifi]   Fuzzel Wi-Fi picker (networkmanager-dmenu)
+  network-menu iphone   connect to the saved iPhone hotspot
+  network-menu manage   nm-connection-editor
+"""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+CONFIG = Path(__file__).resolve().parents[1] / 'config/gui/Wayland/network-menu/config.ini'
+
+
+def run(*args, **kwargs):
+    # Broken global GTK themes emit stderr even on normal Escape cancellation;
+    # networkmanager-dmenu treats that as a launcher failure. Use a clean GTK
+    # base for these tools without changing the desktop theme.
+    if args[0] in ('networkmanager_dmenu', 'nm-connection-editor'):
+        kwargs.setdefault('env', {**os.environ, 'GTK_THEME': 'Adwaita:dark'})
+    return subprocess.run(args, text=True, **kwargs)
+
+
+def notify(message):
+    run('notify-send', 'Network', message)
+
+
+def fields(line):
+    """Decode nmcli terse fields, including escaped colons/backslashes."""
+    result, value, escaped = [], '', False
+    for char in line:
+        if escaped:
+            value += char
+            escaped = False
+        elif char == '\\':
+            escaped = True
+        elif char == ':':
+            result.append(value)
+            value = ''
+        else:
+            value += char
+    return result + [value]
+
+
+def profiles():
+    result = run('nmcli', '-t', '-f', 'UUID,NAME,TYPE,DEVICE',
+                 'connection', 'show', capture_output=True, check=True)
+    return [row for line in result.stdout.splitlines()
+            if len(row := fields(line)) == 4 and row[2] == '802-11-wireless']
+
+
+def connect(uuid):
+    notify('Connecting…')
+    result = run('nmcli', '--wait', '30', 'connection', 'up', 'uuid', uuid,
+                 capture_output=True)
+    notify('Connected' if result.returncode == 0 else
+           'Connection failed. Is Personal Hotspot open on the phone?\n'
+           + result.stderr.strip())
+    return result.returncode
+
+
+def iphone():
+    phones = [row for row in profiles() if 'iphone' in row[1].lower()]
+    if not phones:
+        notify('No saved iPhone network. Connect once from the Wi-Fi picker.')
+        return 1
+    # Prefer the own phone ("iPhone") over other saved iPhone hotspots.
+    phones.sort(key=lambda row: row[1].lower() != 'iphone')
+    return connect(phones[0][0])
+
+
+def picker():
+    # A picker left open (unfocused, on another monitor, or hung) holds
+    # fuzzel's lock and makes every new launch fail; replace it instead.
+    run('pkill', '-f', f'networkmanager_dmenu --config {CONFIG}')
+    run('pkill', '-x', 'fuzzel')
+    for _ in range(20):
+        if run('pgrep', '-x', 'fuzzel', stdout=subprocess.DEVNULL).returncode:
+            break
+        time.sleep(0.05)
+    return run('networkmanager_dmenu', '--config', str(CONFIG)).returncode
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) == 2 else 'wifi'
+    if len(sys.argv) > 2 or action not in ('wifi', 'iphone', 'manage'):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    if action == 'manage':
+        return run('nm-connection-editor').returncode
+    return iphone() if action == 'iphone' else picker()
+
+
+def log(message):
+    """Append to a small launch log: keybind launches have no terminal."""
+    try:
+        path = Path(os.environ.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'network-menu/launch.log'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = path.read_text().splitlines()[-200:] if path.exists() else []
+        lines.append(f"{time.strftime('%F %T')} {message}")
+        path.write_text('\n'.join(lines) + '\n')
+    except OSError:
+        pass
+
+
+if __name__ == '__main__':
+    log(f'start {sys.argv[1:]}')
+    try:
+        code = main()
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f'network-menu: {error}', file=sys.stderr)
+        log(f'error {error}')
+        sys.exit(1)
+    log(f'exit {code}')
+    sys.exit(code)

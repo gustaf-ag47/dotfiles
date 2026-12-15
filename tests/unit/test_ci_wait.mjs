@@ -73,7 +73,7 @@ test('tool registers, terminates the turn and prints the supervisor phrase', asy
   assert.equal(res.terminate, true);
   assert.match(res.content[0].text, /^ci_wait registered: w1 o\/r#7 until checks/);
   assert.equal(b.appended[0].op, 'registered');
-  assert.deepEqual(b.events.at(-1), ['ci-wait:state', { active: true, watches: [{ id: 'w1', target: 'o/r#7', until: 'checks' }] }]);
+  assert.deepEqual(b.events.at(-1), ['ci-wait:state', { active: true, watches: [{ id: 'w1', target: 'o/r#7', until: 'checks', since: b.events.at(-1)[1].watches[0].since, deadline: b.events.at(-1)[1].watches[0].since + 3 * 3600_000 }] }]);
   await assert.rejects(b.tool.execute('c', { pr: 1, run: 2 }, undefined, undefined, b.ctx), /exactly one/);
   await assert.rejects(b.tool.execute('c', { run: 2, until: 'merged' }, undefined, undefined, b.ctx), /needs a pr/);
 });

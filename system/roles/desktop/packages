@@ -6,6 +6,9 @@ hyprlock
 hyprpaper
 waybar
 wofi
+fuzzel
+networkmanager-dmenu
+nm-connection-editor
 # Notifications + control centre (toggles, sliders, history). dunst stays in
 # the xorg role for i3. Night light: hyprsunset (first-party, not in captures).
 swaync
@@ -63,6 +66,8 @@ papirus-icon-theme
 qt5ct
 qt6ct
 firefox
+# Google Meet (screen sharing, hardware codecs); flags in config/gui/chromium-flags.conf.
+chromium
 imv
 nsxiv
 mpv

@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""pr-jump: fuzzy-pick an open PR and jump to the tmux pane whose agent works on it.
+
+  pr-jump            wofi menu (for a Hyprland keybinding)
+  pr-jump --fzf      fzf in the terminal (e.g. a tmux display-popup)
+  pr-jump --list     print the scored menu and exit (debugging)
+  pr-jump --refresh  wait for fresh PR lists instead of using the cache
+
+Rows: one per (PR, pane) candidate, best pane first; PRs with no agent come last
+and open in the browser instead. Evidence per pane, strongest first:
+  - pane cwd is a checkout of the PR's head branch
+  - the window name or the delegate-lane task names the PR
+  - mentions of the PR (#N, pull/N, PR N, the head branch) in the pane's pi
+    session (found via ~/.local/state/pi-panes/<pid>, written by the
+    tmux-pane-session pi extension), weighted towards recent lines
+  - the same mentions in the pane's scrollback
+PRs: `gh pr list` for each GitHub repo a pane sits in, with CI (✓ ✗ …), review
+and conflict badges. Cached; a cache older than 2 min is still shown and
+refreshed in the background. Your own PRs are always listed; others' only when
+some pane mentions them.
+"""
+import json, os, re, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state"))
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "pr-jump"
+PI_PANES = STATE / "pi-panes"
+LANES = HOME / ".pi/agent/delegate-lanes"
+SESSION_TAIL = 1_500_000  # bytes of each pi session to scan
+SCROLLBACK = 3000         # lines of tmux history to scan
+CACHE_TTL = 120
+
+
+def ensure_desktop_env():
+    """Fill in Hyprland/Wayland/D-Bus variables when run from a tmux server or
+    pi pane that started without them (hyprctl, terminal, notify-send)."""
+    run = Path(f"/run/user/{os.getuid()}")
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        socks = sorted((run / "hypr").glob("*/.socket.sock"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if socks:
+            os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = socks[0].parent.name
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        ways = sorted(p.name for p in run.glob("wayland-*") if not p.name.endswith(".lock"))
+        if ways:
+            os.environ["WAYLAND_DISPLAY"] = ways[0]
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS") and (run / "bus").exists():
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={run / 'bus'}"
+    os.environ.setdefault("XDG_RUNTIME_DIR", str(run))
+
+
+ensure_desktop_env()
+
+
+def sh(*cmd, cwd=None):
+    try:
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=20).stdout
+    except Exception:
+        return ""
+
+
+# ---------- panes ----------
+def panes():
+    fmt = "\t".join(["#{pane_id}", "#{session_name}", "#{window_index}", "#{pane_index}",
+                     "#{window_name}", "#{window_id}", "#{pane_pid}", "#{pane_current_path}",
+                     "#{pane_current_command}"])
+    out = []
+    for line in sh("tmux", "list-panes", "-a", "-F", fmt).splitlines():
+        f = line.split("\t")
+        if len(f) == 9:
+            out.append(dict(zip(["id", "sess", "win", "pane", "wname", "wid", "pid", "cwd", "cmd"], f)))
+    return out
+
+
+def children(pid):
+    try:
+        return [int(c) for c in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
+    except Exception:
+        return []
+
+
+def pi_session_file(pane_pid):
+    """Session file of the pi running in this pane, if any."""
+    stack, seen = [int(pane_pid)], 0
+    while stack and seen < 50:
+        pid = stack.pop(); seen += 1
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+        except Exception:
+            continue
+        if comm == "pi":
+            f = PI_PANES / str(pid)
+            if f.exists():
+                return f.read_text().strip()
+            for c in children(pid):  # fallback: a live tool child carries it
+                try:
+                    env = Path(f"/proc/{c}/environ").read_bytes().split(b"\0")
+                    for e in env:
+                        if e.startswith(b"PI_SESSION_FILE="):
+                            return e.split(b"=", 1)[1].decode()
+                except Exception:
+                    pass
+            return None
+        stack.extend(children(pid))
+    return None
+
+
+def tail(path, n):
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2); size = fh.tell()
+            fh.seek(max(0, size - n))
+            return fh.read().decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def lane_tasks():
+    """window_id -> delegate-lane task/window text (open lanes only)."""
+    out = {}
+    for f in LANES.glob("*.json") if LANES.exists() else []:
+        try:
+            d = json.loads(f.read_text())
+        except Exception:
+            continue
+        if d.get("status") not in (None, "open", "running"):
+            continue
+        if d.get("window_id"):
+            out[d["window_id"]] = " ".join(str(d.get(k) or "") for k in ("task", "window", "branch"))
+    return out
+
+
+def git_info(cwd):
+    top = sh("git", "-C", cwd, "rev-parse", "--show-toplevel").strip()
+    if not top:
+        return None, None
+    branch = sh("git", "-C", cwd, "branch", "--show-current").strip()
+    url = sh("git", "-C", cwd, "remote", "get-url", "origin").strip()
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$", url)
+    return (m.group(1) if m else None), branch
+
+
+# ---------- PRs ----------
+PR_FIELDS = "number,title,headRefName,author,isDraft,url,reviewDecision,mergeable,statusCheckRollup"
+
+
+def ci_summary(rollup):
+    """pass | fail | pending | none, per check name (a passing sibling wins over a cancelled one)."""
+    by = {}
+    for c in rollup or []:
+        name = c.get("name") or c.get("context") or "?"
+        if c.get("__typename") == "StatusContext":
+            st = (c.get("state") or "").upper()
+            b = "pass" if st == "SUCCESS" else "pending" if st in ("PENDING", "EXPECTED") else "fail"
+        elif (c.get("status") or "").upper() != "COMPLETED":
+            b = "pending"
+        else:
+            concl = (c.get("conclusion") or "").upper()
+            b = "pass" if concl in ("SUCCESS", "NEUTRAL", "SKIPPED") else "cancel" if concl in ("CANCELLED", "STALE") else "fail"
+        by.setdefault(name, set()).add(b)
+    if not by:
+        return "none"
+    states = []
+    for bs in by.values():
+        states.append("pass" if "pass" in bs else "pending" if "pending" in bs else "fail" if "fail" in bs else "pass")
+    return "fail" if "fail" in states else "pending" if "pending" in states else "pass"
+
+
+def fetch_prs(repo):
+    raw = sh("gh", "pr", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", PR_FIELDS)
+    data = json.loads(raw)
+    me = me_login()
+    out = []
+    for p in data:
+        out.append({
+            "number": p["number"], "title": p["title"], "headRefName": p.get("headRefName"),
+            "author": {"login": (p.get("author") or {}).get("login")}, "isDraft": p.get("isDraft"),
+            "url": p.get("url"), "repo": repo, "mine": (p.get("author") or {}).get("login") == me,
+            "review": p.get("reviewDecision") or "", "mergeable": p.get("mergeable") or "",
+            "ci": ci_summary(p.get("statusCheckRollup")),
+        })
+    return out
+
+
+def prs_for(repo, refresh):
+    """Cached PR list. Stale-while-revalidate: an old cache is returned at once
+    and refreshed in the background, so menus never wait on gh (~6 s/repo)."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    cf = CACHE / (repo.replace("/", "__") + ".v2.json")
+    if not refresh and cf.exists():
+        if time.time() - cf.stat().st_mtime > CACHE_TTL:
+            lock = cf.with_suffix(".refreshing")
+            if not lock.exists() or time.time() - lock.stat().st_mtime > 120:
+                lock.touch()
+                subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--refresh-repo", repo],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            return json.loads(cf.read_text())
+        except Exception:
+            pass
+    try:
+        data = fetch_prs(repo)
+    except Exception:
+        return json.loads(cf.read_text()) if cf.exists() else []
+    tmp = cf.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data)); tmp.replace(cf)
+    cf.with_suffix(".refreshing").unlink(missing_ok=True)
+    return data
+
+
+def pr_badges(pr):
+    b = {"pass": "✓", "fail": "✗", "pending": "…", "none": ""}.get(pr.get("ci", "none"), "")
+    if pr.get("review") == "APPROVED":
+        b += " approved"
+    elif pr.get("review") == "CHANGES_REQUESTED":
+        b += " changes-req"
+    if pr.get("mergeable") == "CONFLICTING":
+        b += " conflict"
+    return b.strip()
+
+
+_me = None
+def me_login():
+    global _me
+    if _me is None:
+        cf = CACHE / "me"
+        if cf.exists():
+            _me = cf.read_text().strip()
+        else:
+            _me = sh("gh", "api", "user", "--jq", ".login").strip()
+            CACHE.mkdir(parents=True, exist_ok=True); cf.write_text(_me)
+    return _me
+
+
+# ---------- scoring ----------
+NUM_RX = re.compile(r"(?:#|pull/|\bPR[ -]?#?|\bpr (?:view|checks|merge|diff|checkout|comment|edit|review|ready) )(\d{2,6})\b", re.I)
+TOK_RX = re.compile(r"[\w][\w./-]{5,}")
+
+
+def mentions(text, branches):
+    """{('n', number) | ('b', branch): recency-weighted count}; later mentions weigh more."""
+    out = {}
+    L = len(text) or 1
+    for m in NUM_RX.finditer(text):
+        k = ("n", int(m.group(1)))
+        out[k] = out.get(k, 0) + 0.2 + 0.8 * m.start() / L
+    for m in TOK_RX.finditer(text):
+        t = m.group(0).rstrip("./-")
+        if t in branches:
+            k = ("b", t)
+            out[k] = out.get(k, 0) + 0.2 + 0.8 * m.start() / L
+    return out
+
+
+def _bkey(branches):
+    import hashlib
+    return hashlib.sha1("\n".join(sorted(branches)).encode()).hexdigest()[:12]
+
+
+def session_mentions(sf, branches, scache):
+    """mentions() of a session tail, cached by file size (sessions only grow)."""
+    try:
+        size = os.path.getsize(sf)
+    except OSError:
+        return {}
+    c = scache.get(sf)
+    if c and c["size"] == size:
+        return {(k[0], int(k[1:]) if k[0] == "n" else k[1:]): v for k, v in c["m"].items()}
+    m = mentions(tail(sf, SESSION_TAIL), branches)
+    scache[sf] = {"size": size, "m": {f"{a}{b}": v for (a, b), v in m.items()}}
+    return m
+
+
+def build(refresh=False):
+    ps = panes()
+    lanes = lane_tasks()
+    with ThreadPoolExecutor(16) as ex:
+        ginfo = list(ex.map(lambda p: git_info(p["cwd"]), ps))
+        sess = list(ex.map(lambda p: pi_session_file(p["pid"]), ps))
+    repos = sorted({r for r, _ in ginfo if r})
+    with ThreadPoolExecutor(8) as ex:
+        allprs = [pr for lst in ex.map(lambda r: prs_for(r, refresh), repos) for pr in lst]
+    branches = {pr["headRefName"] for pr in allprs if len(pr.get("headRefName") or "") > 5}
+    bkey = _bkey(branches)
+    scf = CACHE / "sessions.json"
+    try:
+        scache = json.loads(scf.read_text()) if scf.exists() else {}
+    except Exception:
+        scache = {}
+    if scache.get("_bkey") != bkey:
+        scache = {"_bkey": bkey}
+    for p, (repo, br), sf in zip(ps, ginfo, sess):
+        p["repo"], p["branch"], p["session"] = repo, br, sf
+        p["meta"] = p["wname"] + " " + lanes.get(p["wid"], "")
+        p["m_meta"] = mentions(p["meta"], branches)
+        p["m_meta"].update({("n", int(x)): 1 for x in re.findall(r"\b(\d{3,6})\b", p["meta"])})
+        p["m_sess"] = session_mentions(sf, branches, scache) if sf else {}
+        p["m_scroll"] = mentions(sh("tmux", "capture-pane", "-p", "-J", "-S", f"-{SCROLLBACK}", "-t", p["id"]), branches)
+
+    live = {p["session"] for p in ps if p["session"]}
+    scache = {k: v for k, v in scache.items() if k == "_bkey" or k in live}
+    scf.write_text(json.dumps(scache))
+
+    rows = []
+    for pr in allprs:
+        kn, kb = ("n", pr["number"]), ("b", pr.get("headRefName"))
+        cands = []
+        for p in ps:
+            same_repo = p["repo"] == pr["repo"]
+            s = 0.0
+            if same_repo and p["branch"] and p["branch"] == pr["headRefName"]:
+                s += 30
+            if kn in p["m_meta"] or kb in p["m_meta"]:
+                s += 25
+            s += min(40, 2.0 * (p["m_sess"].get(kn, 0) * (1 if same_repo else 0.3) + p["m_sess"].get(kb, 0)))
+            s += min(10, p["m_scroll"].get(kn, 0) * (1 if same_repo else 0.3) + p["m_scroll"].get(kb, 0))
+            if p["cmd"] == "pi":
+                s *= 1.15  # prefer the agent over a shell sitting in the same worktree
+            if s >= 2:
+                cands.append((s, p))
+        cands.sort(key=lambda t: -t[0])
+        if not cands and not pr["mine"]:
+            continue
+        if not cands:
+            rows.append((-1, pr, None, 0))
+            continue
+        top = cands[0][0]
+        for i, (s, p) in enumerate(cands[:4]):
+            if i and s < top * 0.35:
+                break
+            rows.append((s, pr, p, i))
+    # agent-backed PRs first (newest PR first), alternates right below their PR
+    rows.sort(key=lambda r: (r[2] is None, -r[1]["number"], r[3]))
+    return rows
+
+
+def fmt(row):
+    s, pr, p, rank = row
+    repo = pr["repo"].split("/")[-1]
+    title = pr["title"][:90]
+    draft = " [draft]" if pr.get("isDraft") else ""
+    who = "" if pr["mine"] else f" @{(pr.get('author') or {}).get('login','?')}"
+    if p is None:
+        tgt = "·  no agent (opens browser)"
+    else:
+        arrow = "→" if rank == 0 else "↳"
+        tgt = f"{arrow} {p['sess']}:{p['win']}.{p['pane']} {p['wname']}  ({p['cmd']}, {s:.0f})"
+    badges = pr_badges(pr)
+    badges = f" [{badges}]" if badges else ""
+    return f"#{pr['number']}{badges}  {title}{draft}{who}  [{repo}]   {tgt}"
+
+
+# ---------- jumping ----------
+def ancestors(pid):
+    out = []
+    while pid > 1 and len(out) < 30:
+        out.append(pid)
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except Exception:
+            break
+    return out
+
+
+def jump(p, from_terminal):
+    target = p["id"]
+    clients = []
+    for line in sh("tmux", "list-clients", "-F", "#{client_tty}\t#{client_pid}\t#{client_session}\t#{client_activity}").splitlines():
+        tty, pid, sess, act = line.split("\t")
+        clients.append((tty, int(pid), sess, int(act)))
+    if not clients:
+        subprocess.Popen(["terminal", "-e", "tmux", "attach", "-t", target])
+        return
+    own_tty = os.environ.get("TMUX") and sh("tmux", "display", "-p", "#{client_tty}").strip()
+    if from_terminal and own_tty:
+        client = next(c for c in clients if c[0] == own_tty)
+    else:
+        same = [c for c in clients if c[2] == p["sess"]]
+        client = max(same or clients, key=lambda c: c[3])
+    subprocess.run(["tmux", "switch-client", "-c", client[0], "-t", target])
+    subprocess.run(["tmux", "select-window", "-t", target])
+    subprocess.run(["tmux", "select-pane", "-t", target])
+    if from_terminal:
+        return
+    try:
+        wins = json.loads(sh("hyprctl", "clients", "-j"))
+        pids = {w["pid"]: w["address"] for w in wins}
+        for a in ancestors(client[1]):
+            if a in pids:
+                subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{pids[a]}"],
+                               capture_output=True)
+                break
+    except Exception:
+        pass
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--refresh-repo"]:
+        prs_for(args[1], refresh=True); return
+    rows = build(refresh="--refresh" in args)
+    lines = [fmt(r) for r in rows]
+    if "--list" in args:
+        print("\n".join(lines)); return
+    menu = "\n".join(lines)
+    if "--fzf" in args:
+        res = subprocess.run(["fzf", "--no-sort", "--prompt", "PR> ", "--height", "100%"],
+                             input=menu, capture_output=False, stdout=subprocess.PIPE, text=True)
+    else:
+        res = subprocess.run(["wofi", "--dmenu", "-i", "--prompt", "PR / agent", "--width", "1400",
+                              "--lines", "20", "--cache-file", "/dev/null"],
+                             input=menu, stdout=subprocess.PIPE, text=True)
+    choice = res.stdout.rstrip("\n")
+    if not choice or choice not in lines:
+        return
+    _, pr, p, _ = rows[lines.index(choice)]
+    if p is None:
+        subprocess.Popen(["xdg-open", pr["url"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        jump(p, from_terminal="--fzf" in args)
+
+
+if __name__ == "__main__":
+    main()

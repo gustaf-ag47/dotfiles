@@ -161,7 +161,7 @@ export function setup(pi: ExtensionAPI, deps: Deps = {}) {
 	const pending = () => watches.size > 0 || ciActive.length > 0;
 
 	function emitState() {
-		const list = [...watches.values()].map((w) => ({ id: w.id, target: describe(w) }));
+		const list = [...watches.values()].map((w) => ({ id: w.id, target: describe(w), kind: w.kind, since: w.registeredAt, deadline: w.registeredAt + w.maxMs, ...(w.kind === "command" ? { command: w.target.slice(0, 300) } : {}) }));
 		pi.events?.emit?.("wait-for:state", { active: list.length > 0, watches: list });
 		if (ctxRef?.hasUI) {
 			const text = [...watches.values()].map((w) => `⏳ ${w.id} ${w.kind}`).join("  ");

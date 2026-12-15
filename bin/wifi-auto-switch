@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Return from a phone hotspot to home/office Wi-Fi after coming back into range.
+
+NetworkManager falls back to a hotspot when the preferred Wi-Fi drops (via
+autoconnect priorities). This timer job only handles the way back: a preferred
+network that has been steadily visible for RETURN_AFTER seconds wins. The
+network you were on right before the hotspot is the exception: it must first
+be gone for GONE_AFTER seconds (you left the building), so a manual switch to
+the hotspot while still in range of that Wi-Fi is kept.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+
+CONFIG = Path.home() / '.config/wifi-auto-switch.json'
+STATE = Path(os.environ.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'wifi-auto-switch.json'
+GOOD_SIGNAL = 35      # % needed to count a network as back
+GONE_SIGNAL = 20      # below this (or invisible) the network counts as gone
+GONE_AFTER = 60       # seconds a network must be gone to count as "left"
+RETURN_AFTER = 120    # seconds a network must be steadily back before switching
+RETRY_AFTER = 300     # seconds between switch attempts
+
+
+def nm(*args):
+    return subprocess.run(['nmcli', '--wait', '20', *args], capture_output=True,
+                          text=True, timeout=30, check=True).stdout.strip()
+
+
+def scan(device):
+    nm('device', 'wifi', 'rescan', 'ifname', device)
+    # Parse from the right: SSIDs may contain colons. Disable nmcli escaping.
+    output = nm('-t', '--escape', 'no', '-f', 'SSID,SIGNAL', 'device', 'wifi',
+                'list', 'ifname', device, '--rescan', 'no')
+    visible = {}
+    for line in output.splitlines():
+        ssid, _, signal = line.rpartition(':')
+        if signal.isdigit():
+            visible[ssid] = max(visible.get(ssid, 0), int(signal))
+    return visible
+
+
+def update(state, preferred, visible, now):
+    """Track per-network gone/back timers; return the network to switch to."""
+    for network in preferred:
+        uuid, signal = network['uuid'], visible.get(network['ssid'], 0)
+        info = state.setdefault('networks', {}).setdefault(uuid, {})
+        info.setdefault('left', uuid != state.get('previous'))
+        if signal < GONE_SIGNAL:
+            info.pop('back_since', None)
+            info.setdefault('gone_since', now)
+            if now - info['gone_since'] >= GONE_AFTER:
+                info['left'] = True
+        elif signal >= GOOD_SIGNAL:
+            info.pop('gone_since', None)
+            info.setdefault('back_since', now)
+        else:  # in between: neither clearly gone nor clearly back
+            info.pop('gone_since', None)
+            info.pop('back_since', None)
+    for network in preferred:  # config order is preference order
+        info = state['networks'][network['uuid']]
+        if info.get('left') and now - info.get('back_since', now) >= RETURN_AFTER:
+            return network
+    return None
+
+
+def main():
+    if not CONFIG.exists():
+        return
+    config = json.loads(CONFIG.read_text())
+    device = config['device']
+    if nm('radio', 'wifi') != 'enabled':
+        return
+    hotspots = config['hotspots']
+    active = nm('-g', 'GENERAL.CON-UUID', 'device', 'show', device)
+    try:
+        state = json.loads(STATE.read_text())
+    except (FileNotFoundError, ValueError):
+        state = {}
+    if active not in hotspots:
+        # Remember the network in use, so a later manual switch to a hotspot
+        # is not undone while that network is still in range.
+        if active and state != {'previous': active}:
+            save({'previous': active})
+        return
+    now = time.time()
+    target = update(state, config['preferred'], scan(device), now)
+    if target and now - state.get('attempt', 0) >= RETRY_AFTER:
+        # Recheck: don't override a manual switch made during the scan.
+        if nm('-g', 'GENERAL.CON-UUID', 'device', 'show', device) == active:
+            state['attempt'] = now
+            print(f"{target['ssid']} back in range; leaving hotspot", flush=True)
+            try:
+                nm('connection', 'up', 'uuid', target['uuid'], 'ifname', device)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                print('Preferred network failed; restoring hotspot', flush=True)
+                nm('connection', 'up', 'uuid', active, 'ifname', device)
+    save(state)
+
+
+def save(state):
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(state))
+
+
+if __name__ == '__main__':
+    main()
