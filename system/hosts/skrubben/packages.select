@@ -1,0 +1,3 @@
+# Keep the resolvconf provider for this host's systemd-resolved stub.
+-openresolv
++systemd-resolvconf
