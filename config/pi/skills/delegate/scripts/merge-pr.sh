@@ -93,8 +93,10 @@ for ((i = 0; i < ${#GH_ARGS[@]}; i++)); do
 	fi
 done
 
-pr_json="$(gh pr view "$PR_NUMBER" "${repo_args[@]}" --json headRefOid,state 2>&1)" ||
-	die "gh pr view $PR_NUMBER failed: $pr_json"
+pr_err="$(mktemp)"
+pr_json="$(gh pr view "$PR_NUMBER" "${repo_args[@]}" --json headRefOid,state 2>"$pr_err")" ||
+	die "gh pr view $PR_NUMBER failed: $(cat "$pr_err")"
+rm -f "$pr_err"
 
 pr_state="$(printf '%s' "$pr_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
 if [ "$pr_state" = "MERGED" ]; then
