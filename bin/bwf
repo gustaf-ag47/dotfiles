@@ -240,7 +240,7 @@ case "${1:-}" in
     MODE=passwd; shift ;;
   lock)
     s="$(cat "$SESSION_FILE" 2>/dev/null || true)"
-    [[ -n "$s" ]] && bw --session "$s" lock &>/dev/null || true
+    if [[ -n "$s" ]]; then bw --session "$s" lock &>/dev/null || true; fi
     rm -rf "$DIR"
     echo "bwf: session and cache cleared."
     exit 0 ;;
