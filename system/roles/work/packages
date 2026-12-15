@@ -1,6 +1,7 @@
 # role: work -- Professional (day job): cloud CLIs, VPN, company chat and IDEs.
 # Official repos, one per line. AUR packages go in packages.aur.
 aws-cli
+google-cloud-cli
 composer
 qopenvpn
 openresolv
