@@ -1,8 +1,10 @@
 [Unit]
 Description=TLP power-saver while the lid is closed on battery
 Documentation=file:///usr/local/bin/lid-power
-After=tlp.service
-Wants=tlp.service
+# No After=/Wants=tlp.service: tlp.service is After=multi-user.target, so with
+# WantedBy=multi-user.target that ordering is a cycle and systemd deletes this
+# start job at boot (2026-11-25: never ran, power-saver stuck after lid open).
+# lid-power only runs `tlp`; a boot-time race is corrected by the next lid/AC event.
 
 [Service]
 Type=simple
