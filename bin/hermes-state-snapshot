@@ -32,6 +32,8 @@ SECRETS=(.env auth.json google_token.json google_client_secret.json vault/vault.
 
 umask 077
 mkdir -p "$OUT/db" "$OUT/files/cron" "$SECRETS_OUT"
+# A killed run leaves its .tmp.* behind (the trap never fires); drop stale ones.
+find "$OUT" -maxdepth 1 -name '.tmp.*' -type d -mmin +60 -exec rm -rf {} +
 tmp=$(mktemp -d "$OUT/.tmp.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
