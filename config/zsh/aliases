@@ -13,6 +13,9 @@ codex() {
     esac
 }
 
+# Hermes runs only on skrubben; elsewhere `hermes` runs it there over ssh.
+(( $+commands[hermes] )) || alias hermes='hermes-remote'
+
 alias ga='git add'
 alias gc='git commit'
 alias gp='git push'
