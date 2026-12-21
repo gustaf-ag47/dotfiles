@@ -177,6 +177,13 @@ mkdir -p "$XDG_CONFIG_HOME/mycli"
 link_config "$DOTFILES/config/mycli/myclirc" "$XDG_CONFIG_HOME/mycli/myclirc"
 link_config "$DOTFILES/config/xdg-user-dirs/user-dirs.dirs" "$XDG_CONFIG_HOME/user-dirs.dirs"
 
+# Host-specific cleanup exclusions preserve owner-managed worktrees and data.
+for tmpfiles_rule in "$DOTFILES/config/user-tmpfiles.d/hosts/$RUNNING_HOSTNAME"/*.conf; do
+	[ -f "$tmpfiles_rule" ] || continue
+	mkdir -p "$XDG_CONFIG_HOME/user-tmpfiles.d"
+	link_config "$tmpfiles_rule" "$XDG_CONFIG_HOME/user-tmpfiles.d/$(basename "$tmpfiles_rule")"
+done
+
 # Claude Code auth helper: sourced by .zshenv to select the OAuth token with the
 # most quota headroom (see bin/claude-token-refresh / bin/llm-proxy).
 mkdir -p "$XDG_CONFIG_HOME/claude-code"
