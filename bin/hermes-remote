@@ -1,26 +1,43 @@
 #!/bin/bash
-# hermes-remote: run the Hermes CLI on the gateway host from any machine.
+# hermes-remote: talk to Hermes on the gateway host from any terminal.
 #
-#   hermes-remote                 interactive chat (hermes chat --cli)
-#   hermes-remote <args...>       any hermes subcommand, e.g. `cron list`
+#   hermes-remote            attach to the long-running Hermes chat (tmux
+#                            session/window "hermes" on skrubben), starting
+#                            it if needed; closing the pane leaves it running
+#   hermes-remote new        a separate, throwaway chat session
+#   hermes-remote <args...>  any hermes subcommand, e.g. `cron list`
 #
 # Hermes state (memory, skills, crons, sessions) lives only on skrubben, so
-# clients run the CLI there over ssh instead of keeping a local copy.
-# Open it in a pane below:  tmux split-window -v hermes-remote
+# clients run it there over ssh instead of keeping a local copy. The
+# persistent window is the one the hermes skill (hermes-send.sh) types into.
+# In a pane below:  tmux split-window -v hermes-remote
+# Inside local tmux, F9 hands keys to the remote tmux (F9 again to return).
 #
 # HERMES_HOST overrides the ssh destination (default: skrubben).
 set -euo pipefail
 
 host="${HERMES_HOST:-skrubben}"
-if [ "$#" -eq 0 ]; then
-	set -- chat --cli
-fi
 
-# Quote each argument so the remote shell sees them unchanged.
-remote_cmd="hermes"
-for arg in "$@"; do
-	remote_cmd+=" $(printf '%q' "$arg")"
-done
+quote_args() {
+	local out="" arg
+	for arg in "$@"; do
+		out+=" $(printf '%q' "$arg")"
+	done
+	printf '%s' "${out# }"
+}
+
+case "${1:-}" in
+'')
+	remote_cmd="tmux new-session -A -s hermes -n hermes $(quote_args hermes chat --cli)"
+	;;
+new)
+	shift
+	remote_cmd="hermes $(quote_args chat --cli "$@")"
+	;;
+*)
+	remote_cmd="hermes $(quote_args "$@")"
+	;;
+esac
 
 tty_flag=-T
 [ -t 0 ] && [ -t 1 ] && tty_flag=-t
